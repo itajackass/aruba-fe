@@ -83,9 +83,11 @@ l'errore 429.
 
 La soluzione è salvare il token e ripassarlo al client la volta dopo. Il package:
 
-- chiama la tua funzione `quando_cambia_token` ogni volta che ottiene un token nuovo (login o rinnovo);
-- riusa il token che gli passi con `token` finché è valido, poi lo rinnova da solo;
-- fa un nuovo login solo se il token manca o non è più rinnovabile.
+- riusa il token che gli passi con l'opzione `token` finché è valido, poi lo rinnova da solo;
+- fa un nuovo login solo se il token manca o non è più rinnovabile;
+- ogni volta che ottiene un token nuovo (login o rinnovo) chiama la tua funzione `quando_cambia_token` e le passa
+  quel token nuovo, che sostituisce quello di partenza: è lui che va salvato. Finché il token di partenza è valido la
+  funzione non viene chiamata.
 
 ### Com'è fatto un `Token`
 
@@ -140,9 +142,9 @@ if (is_file($fileToken)) {
 
 $client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
     'token' => $tokenSalvato,   // null: il client farà il login
-    'quando_cambia_token' => function (Token $token) use ($fileToken) {
-        // toArray(): access_token, refresh_token e scadenza (testo in UTC)
-        file_put_contents($fileToken, json_encode($token->toArray()), LOCK_EX);
+    'quando_cambia_token' => function (Token $tokenNuovo) use ($fileToken) {
+        // $tokenNuovo lo passa il client: è il token appena ottenuto con un login o un rinnovo
+        file_put_contents($fileToken, json_encode($tokenNuovo->toArray()), LOCK_EX);
     },
 ]);
 ```
@@ -155,9 +157,9 @@ $riga = $pdo->query('SELECT access_token, refresh_token, scadenza FROM aruba_tok
 
 $client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
     'token' => $riga ? Token::daArray($riga) : null,
-    'quando_cambia_token' => function (Token $token) use ($pdo) {
+    'quando_cambia_token' => function (Token $tokenNuovo) use ($pdo) {
         // scrittura: una riga sola, sostituita a ogni login o rinnovo
-        $dati = $token->toArray();
+        $dati = $tokenNuovo->toArray();
         $pdo->prepare('REPLACE INTO aruba_token (id, access_token, refresh_token, scadenza) VALUES (1, ?, ?, ?)')
             ->execute([$dati['access_token'], $dati['refresh_token'], $dati['scadenza']]);
     },
@@ -417,7 +419,7 @@ Quarto argomento del costruttore, tutte facoltative:
 | Opzione               | Default | A cosa serve                                                                                     |
 | --------------------- | ------- | ------------------------------------------------------------------------------------------------ |
 | `token`               | null    | token salvato in precedenza ([Il token di accesso](#il-token-di-accesso))                         |
-| `quando_cambia_token` | -       | `function (Token $token)`, chiamata dopo ogni login o rinnovo per salvare il token               |
+| `quando_cambia_token` | -       | `function (Token $tokenNuovo)`, chiamata dopo ogni login o rinnovo per salvare il token          |
 | `pausa_chiamate`      | 5       | secondi minimi tra due chiamate dello stesso client; 0 per nessuna pausa                         |
 | `margine_token`       | 300     | secondi prima della scadenza in cui il token si rinnova già                                      |
 | `timeout`             | 30      | secondi massimi per ogni richiesta                                                               |
