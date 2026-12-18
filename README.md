@@ -87,7 +87,43 @@ La soluzione è salvare il token e ripassarlo al client la volta dopo. Il packag
 - riusa il token che gli passi con `token` finché è valido, poi lo rinnova da solo;
 - fa un nuovo login solo se il token manca o non è più rinnovabile.
 
-Dove salvarlo lo decidi tu. L'esempio più semplice è un file JSON:
+### Com'è fatto un `Token`
+
+Un token non è una stringa sola: sono tre informazioni, e per riusarlo servono tutte.
+
+| Dato            | Metodo            | A cosa serve                                                                       |
+| --------------- | ----------------- | ---------------------------------------------------------------------------------- |
+| access token    | `accessToken()`   | la chiave mandata ad Aruba a ogni chiamata; vale 30 minuti                         |
+| refresh token   | `refreshToken()`  | serve a ottenere un access token nuovo senza la password, fino a 30 minuti dopo la scadenza |
+| scadenza        | `scadenza()`      | quando scade l'access token (`DateTimeImmutable` in UTC): il package lo rinnova poco prima |
+
+Per salvarlo, `$token->toArray()` restituisce un array di tre stringhe:
+
+```php
+$dati = $token->toArray();
+
+// $dati contiene:
+[
+    'access_token'  => 'eyJhbGciOiJIUzI1NiIs...',
+    'refresh_token' => '8f2c1d0b7a...',
+    'scadenza'      => '2026-12-18 16:42:10',   // formato Token::FORMATO_SCADENZA (Y-m-d H:i:s), in UTC
+];
+```
+
+`Token::daArray($array)` fa il contrario: riceve lo stesso array e restituisce il `Token`, oppure `null` se manca
+l'access token o la scadenza non si legge (in quel caso il client fa un nuovo login). Le chiavi sono sempre quelle tre:
+puoi salvarle come preferisci (un file, tre colonne di una tabella, una sessione) purché tu le rimetta nell'array con
+gli stessi nomi.
+
+### Esempio: il token in un file
+
+Il caso più semplice è un file di testo con l'array scritto in JSON. Il file contiene una riga così:
+
+```json
+{"access_token":"eyJhbGciOiJIUzI1NiIs...","refresh_token":"8f2c1d0b7a...","scadenza":"2026-12-18 16:42:10"}
+```
+
+`json_encode()` trasforma l'array in questo testo e `json_decode(..., true)` lo ritrasforma in array:
 
 ```php
 use Itajackass\ArubaFe\Ambiente;
@@ -111,8 +147,24 @@ $client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
 ]);
 ```
 
-Con un database è lo stesso: salva `$token->toArray()` (per esempio come JSON in una colonna) e rileggilo con
-`Token::daArray()`.
+### Esempio: il token in una tabella
+
+```php
+// lettura: le tre colonne, con i nomi che vuole Token::daArray()
+$riga = $pdo->query('SELECT access_token, refresh_token, scadenza FROM aruba_token WHERE id = 1')->fetch(PDO::FETCH_ASSOC);
+
+$client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
+    'token' => $riga ? Token::daArray($riga) : null,
+    'quando_cambia_token' => function (Token $token) use ($pdo) {
+        // scrittura: una riga sola, sostituita a ogni login o rinnovo
+        $dati = $token->toArray();
+        $pdo->prepare('REPLACE INTO aruba_token (id, access_token, refresh_token, scadenza) VALUES (1, ?, ?, ?)')
+            ->execute([$dati['access_token'], $dati['refresh_token'], $dati['scadenza']]);
+    },
+]);
+```
+
+La colonna `scadenza` può essere `DATETIME`: il formato `Y-m-d H:i:s` è quello di MySQL. Ricorda che è in UTC.
 
 ## Inviare una fattura
 
