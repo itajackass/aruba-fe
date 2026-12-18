@@ -34,13 +34,17 @@ final class FattureInviate extends RicercaFatture
 	/**
 	 * Carica una fattura XML non firmata: Aruba la firma (se previsto) e la trasmette allo SdI.
 	 *
-	 * ATTENZIONE: in produzione la fattura arriva davvero allo SdI. Per provare usare l'ambiente demo. Secondo la
-	 * documentazione l'opzione dryRun fa solo i controlli, ma in una prova nella demo (18/12/2026) la fattura è stata
-	 * caricata lo stesso: non fidarsi di dryRun in produzione finché Aruba non lo chiarisce.
+	 * ATTENZIONE: in produzione la fattura arriva davvero allo SdI. Per provare usare l'ambiente demo.
+	 *
+	 * Con dryRun la fattura NON va allo SdI (confermato da Aruba, dicembre 2026), ma Aruba la registra lo stesso: la
+	 * risposta ha un uploadFileName e la fattura compare tra le inviate con stato "Inviata", che resta così per sempre
+	 * (non c'è uno stato apposta). Quel nome file non va quindi salvato come riferimento della fattura. Nella demo un
+	 * caricamento vero dello stesso file subito dopo un dryRun è stato rifiutato con 0034 (file già inviato); ore dopo
+	 * è stato accettato.
 	 *
 	 * @param string $xml contenuto del file XML (non in base64: lo codifica il package)
 	 * @param array $opzioni nomi di Aruba:
-	 *                       - dryRun (bool): solo controlli, la fattura non viene inviata
+	 *                       - dryRun (bool): solo controlli, la fattura non va allo SdI (vedi sopra)
 	 *                       - skipExtraSchema (bool): salta i controlli extra-schema sincroni (lo SdI li fa comunque)
 	 *                       - senderPIVA (string): solo per TD26, es. IT01234567890
 	 *                       - credential, domain (string): credenziali della firma automatica, se l'utente le ha

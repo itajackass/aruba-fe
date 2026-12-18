@@ -1,133 +1,438 @@
 # itajackass/aruba-fe
 
-Client PHP per le API v2 di Fatturazione Elettronica di Aruba
-([documentazione v2](https://fatturazioneelettronica.aruba.it/apidoc/v2/docs.html)).
+Client PHP per le **API v2 di Fatturazione Elettronica di Aruba**
+([documentazione ufficiale](https://fatturazioneelettronica.aruba.it/apidoc/v2/docs.html)).
 
-- PHP 8.0 o superiore, solo `ext-curl` ed `ext-json`, nessuna dipendenza.
-- Non sa niente di database o file: il token lo salva e lo ripassa chi usa il client.
-- Ricerca e lettura delle fatture ricevute e inviate, caricamento delle fatture da inviare (`upload`, `uploadSigned`,
-  con `dryRun` per i soli controlli), simulatore SdI dell'ambiente demo.
-- Esito committente (accettazione / rifiuto delle fatture ricevute in formato FPA12).
-- Non ci sono le comunicazioni (liquidazioni IVA, dati fatture), i download in blocco e le callback.
+Con questo package un gestionale PHP può:
+
+- inviare le fatture allo SdI tramite Aruba (XML da firmare o già firmato);
+- leggere lo stato e le notifiche SdI delle fatture inviate;
+- scaricare le fatture ricevute dai fornitori;
+- mandare l'esito committente (accettazione o rifiuto) per le fatture ricevute dalla Pubblica Amministrazione;
+- simulare lo SdI nell'ambiente demo di Aruba, per le prove.
+
+Il package non salva niente da solo, né su database né su file: restituisce i dati e lascia a te dove conservarli.
+
+> Package non ufficiale: non è un prodotto di Aruba S.p.A. e non è collegato ad Aruba.
+
+## Indice
+
+- [Requisiti](#requisiti)
+- [Installazione](#installazione)
+- [Primi passi](#primi-passi)
+- [Il token di accesso](#il-token-di-accesso)
+- [Inviare una fattura](#inviare-una-fattura)
+- [Stato e notifiche di una fattura inviata](#stato-e-notifiche-di-una-fattura-inviata)
+- [Scaricare le fatture ricevute](#scaricare-le-fatture-ricevute)
+- [Esito committente](#esito-committente)
+- [Ambiente demo e simulatore SdI](#ambiente-demo-e-simulatore-sdi)
+- [Errori](#errori)
+- [Limiti di Aruba](#limiti-di-aruba)
+- [Opzioni del client](#opzioni-del-client)
+- [Tutti i metodi](#tutti-i-metodi)
+- [Dettagli tecnici](#dettagli-tecnici)
+- [Avvertenze](#avvertenze)
+- [Test](#test)
+- [Licenza](#licenza)
+
+## Requisiti
+
+- PHP 8.0 o superiore
+- estensioni `curl` e `json`
+- un account Aruba Fatturazione Elettronica con accesso alle API (le credenziali sono quelle del servizio, non della
+  PEC)
+
+Nessun'altra dipendenza.
 
 ## Installazione
 
-```
+```bash
 composer require itajackass/aruba-fe
 ```
 
-Senza composer basta includere `autoload.php`.
+Senza Composer basta includere il file `autoload.php` del package:
 
-## Cosa copre
+```php
+require '/percorso/aruba-fe/autoload.php';
+```
 
-| Metodo | Endpoint Aruba |
-|---|---|
-| `account()->userInfo()` | `GET /auth/userInfo` |
-| `account()->multicedenti()`, `multicedente($id)` | `GET /auth/multicedenti`, `/auth/multicedenti/{id}` |
-| `fattureRicevute()->cerca()` / `fattureInviate()->cerca()` | `GET /api/v2/invoices-in` / `invoices-out` (una pagina) |
-| `->cercaTutte()` | stessa ricerca, divisa in finestre di 2 giorni e tutte le pagine |
-| `->dettaglio(['id' => ...])` | `GET .../detail` (anche `filename` o `idSdi`) |
-| `->notifiche(['id' => ...])` | `GET .../notifications` |
-| `->dettaglioNotifica($filename)` | `GET .../notifications/detail` |
-| `->zip([...])`, `->pdd([...])` | `GET .../zip`, `.../pdd` (`pdd` restituisce null se non disponibile) |
-| `fattureInviate()->carica($xml, ['dryRun' => true])` | `POST /services/invoice/upload` (XML non firmato) |
-| `fattureInviate()->caricaFirmata($file)` | `POST /services/invoice/uploadSigned` (.xml.p7m CAdES o .xml XAdES) |
-| `fattureRicevute()->inviaEsito($filename, $idSdi, 'EC01')` | `POST /services/invoice/in/sendEsitoCommittente` (solo FPA12, entro 15 giorni) |
-| `fattureRicevute()->statoEsito($esitoFileName)` | `GET /services/invoice/in/sendEsitoCommittente/{filename}` |
-| `simulatore()->fatturaRicevuta($paese, $partitaIva)` | `POST /services/sdisimulator/invoiceIn` (solo demo) |
-| `simulatore()->notificaFatturaInviata($file, $tipo)` | `POST /services/sdisimulator/notificationOut` (solo demo: RC, NS, MC, AT, NE_EC01, NE_EC02, DT) |
-
-`carica()` e `caricaFirmata()` ricevono il file così com'è (lo codifica in base64 il package), rifiutano senza chiamate
-un file oltre 5 MB e, se Aruba risponde con un errorCode diverso da `0000`, lanciano `ErroreInvio` con il codice
-(`codiceAruba()`, es. 0092 XSD, 0094 IdTrasmittente diverso da Aruba PEC 01879020517, 0034 file già inviato). Con
-un client di produzione la fattura arriva davvero allo SdI: per le prove usare la demo o `dryRun`.
-
-Il simulatore rifiuta un client di produzione (`LogicException`) prima di fare qualsiasi chiamata. `get()` e `post()`
-del client sono pubblici per gli endpoint non ancora coperti.
-
-Le risposte sono gli array di Aruba così come arrivano. I file (`file`, `unsignedFile`, `pdfFile`) si decodificano con
-`Utilita::decodificaFile()`, che gestisce anche i file codificati due volte in base64.
-
-## Uso
+## Primi passi
 
 ```php
 use Itajackass\ArubaFe\Ambiente;
 use Itajackass\ArubaFe\Client;
-use Itajackass\ArubaFe\Eccezioni\ArubaException;
-use Itajackass\ArubaFe\Eccezioni\LimiteChiamate;
-use Itajackass\ArubaFe\Token;
-use Itajackass\ArubaFe\Utilita;
 
-$client = new Client($username, $password, Ambiente::PRODUZIONE, [
-	'token' => Token::daArray($tokenSalvato),               // null = nuovo login
-	'quando_cambia_token' => function (Token $token) {
-		salva_token($token->toArray());                     // access_token, refresh_token, scadenza (UTC)
-	},
+require 'vendor/autoload.php';
+
+// Ambiente::DEMO per le prove, Ambiente::PRODUZIONE per il lavoro vero
+$client = new Client('utente-aruba', 'password-aruba', Ambiente::DEMO);
+
+$account = $client->account()->userInfo();
+
+echo $account['userDescription'] . ' - P.IVA ' . $account['vatCode'];
+```
+
+Il client fa il login da solo alla prima chiamata. Tutte le risposte sono gli array di Aruba così come arrivano, con i
+nomi dei campi della documentazione ufficiale.
+
+## Il token di accesso
+
+Al login Aruba restituisce un **token** che vale 30 minuti. Aruba permette un solo login al minuto per indirizzo IP:
+se il tuo script crea un client nuovo a ogni esecuzione (una pagina, un cron) e fa ogni volta il login, presto riceve
+l'errore 429.
+
+La soluzione è salvare il token e ripassarlo al client la volta dopo. Il package:
+
+- chiama la tua funzione `quando_cambia_token` ogni volta che ottiene un token nuovo (login o rinnovo);
+- riusa il token che gli passi con `token` finché è valido, poi lo rinnova da solo;
+- fa un nuovo login solo se il token manca o non è più rinnovabile.
+
+Dove salvarlo lo decidi tu. L'esempio più semplice è un file JSON:
+
+```php
+use Itajackass\ArubaFe\Ambiente;
+use Itajackass\ArubaFe\Client;
+use Itajackass\ArubaFe\Token;
+
+// fuori dalla cartella pubblica del sito: il token dà accesso alle fatture
+$fileToken = '/percorso/privato/aruba-token.json';
+
+$tokenSalvato = null;
+if (is_file($fileToken)) {
+    $tokenSalvato = Token::daArray(json_decode(file_get_contents($fileToken), true) ?: []);
+}
+
+$client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
+    'token' => $tokenSalvato,   // null: il client farà il login
+    'quando_cambia_token' => function (Token $token) use ($fileToken) {
+        // toArray(): access_token, refresh_token e scadenza (testo in UTC)
+        file_put_contents($fileToken, json_encode($token->toArray()), LOCK_EX);
+    },
 ]);
+```
+
+Con un database è lo stesso: salva `$token->toArray()` (per esempio come JSON in una colonna) e rileggilo con
+`Token::daArray()`.
+
+## Inviare una fattura
+
+`carica()` riceve l'XML della fattura (FatturaPA) così com'è: la codifica in base64 la fa il package. Aruba firma il
+file e lo trasmette allo SdI.
+
+```php
+use Itajackass\ArubaFe\Eccezioni\ErroreInvio;
+
+$xml = file_get_contents('/percorso/IT01234567890_00001.xml');
 
 try {
-	$ricevute = $client->fattureRicevute();
-	foreach ($ricevute->cercaTutte($da, $a, ['receiverCountry' => 'IT', 'receiverVatcode' => $piva], [
-		'quando_finestra_completata' => function (DateTimeImmutable $fine) {
-			salva_punto_raggiunto($fine);                   // anche quando la finestra è vuota
-		},
-	]) as $lotto) {
-		$dettaglio = $ricevute->dettaglio(['id' => $lotto['id']], ['includeUnsignedFile' => true]);
-		$xml = Utilita::decodificaFile($dettaglio['unsignedFile'] ?? $dettaglio['file']);
-	}
-} catch (LimiteChiamate $e) {
-	// 429: fermarsi e riprovare al giro dopo (ogni chiamata respinta allunga il blocco)
-} catch (ArubaException $e) {
-	// ErroreAutenticazione, ErroreRisposta, ErroreConnessione, ErroreInvio (caricamento), ErroreEsito (esito)
+    $risposta = $client->fattureInviate()->carica($xml);
+
+    // Il nome del file assegnato da Aruba (es. IT01879020517_aBcDe.xml.p7m): salvalo insieme alla fattura,
+    // serve per leggerne lo stato e le notifiche.
+    $nomeFileAruba = $risposta['uploadFileName'];
+
+} catch (ErroreInvio $e) {
+    // Aruba ha rifiutato il file nei controlli immediati: la fattura NON è partita
+    echo 'Errore ' . $e->codiceAruba() . ': ' . $e->descrizioneAruba();
 }
 ```
 
+Codici di errore frequenti: `0092` XML non valido (schema), `0094` IdTrasmittente diverso da quello di Aruba
+(IT01879020517), `0034` file già inviato.
+
+Per un file già firmato (`.xml.p7m` CAdES o `.xml` XAdES) usa `caricaFirmata($contenutoBinario)`. Entrambi i metodi
+rifiutano, senza chiamare Aruba, un file oltre 5 MB.
+
+> **Attenzione**: con un client di produzione la fattura arriva davvero allo SdI e al cliente. Per le prove usa
+> l'ambiente demo.
+
+### Solo controlli: `dryRun`
+
+Con `['dryRun' => true]` Aruba fa i controlli immediati (schema, IdTrasmittente...) ma **non manda la fattura allo
+SdI**:
+
+```php
+try {
+    $client->fattureInviate()->carica($xml, ['dryRun' => true]);
+    // controlli superati
+} catch (ErroreInvio $e) {
+    // stessi codici di errore di un invio vero
+}
+```
+
+Da sapere (confermato da Aruba):
+
+- la fattura controllata compare comunque tra le inviate su Aruba, con stato **Inviata**, e ci resta per sempre: non
+  esiste uno stato apposta per i controlli;
+- la risposta contiene un `uploadFileName`: **non salvarlo** come riferimento della fattura, perché il suo stato non
+  cambierà mai;
+- nella demo un invio vero dello stesso file subito dopo il controllo è stato rifiutato con `0034` (file già inviato),
+  mentre ore dopo è passato: se fai il controllo e poi l'invio, tieni conto di questo errore.
+
+## Stato e notifiche di una fattura inviata
+
+Con il nome del file restituito dall'invio basta una chiamata:
+
+```php
+$dettaglio = $client->fattureInviate()->dettaglio(
+    ['filename' => $nomeFileAruba],
+    ['includeFile' => false]    // non serve scaricare di nuovo il file
+);
+
+// un file può contenere più fatture: ognuna ha il suo stato
+foreach ($dettaglio['invoices'] as $fattura) {
+    echo $fattura['number'] . ' del ' . $fattura['invoiceDate'] . ': ' . $fattura['status'] . PHP_EOL;
+}
+```
+
+Stati possibili: Presa in carico, Inviata, Errore elaborazione, Scartata, Non consegnata, Recapito impossibile,
+Consegnata, Accettata, Rifiutata, Decorrenza termini.
+
+Le notifiche dello SdI (RC ricevuta di consegna, NS scarto, MC mancata consegna, NE esito, DT decorrenza termini...):
+
+```php
+$risposta = $client->fattureInviate()->notifiche(['filename' => $nomeFileAruba]);
+
+foreach ($risposta['notifications'] as $notifica) {
+    echo $notifica['date'] . ' ' . $notifica['docType'] . ' ' . $notifica['result'] . PHP_EOL;
+}
+
+// il file XML di una notifica
+$notifica = $client->fattureInviate()->dettaglioNotifica($risposta['notifications'][0]['filename']);
+```
+
+## Scaricare le fatture ricevute
+
+La ricerca della v2 accetta al massimo **2 giorni** per volta (data di arrivo su Aruba). `cercaTutte()` divide da sola
+un periodo qualsiasi in finestre di 2 giorni, legge tutte le pagine e restituisce i file uno alla volta. Ogni file
+(lotto) può contenere una o più fatture dello stesso fornitore.
+
+Un recupero periodico (per esempio un cron ogni 10 minuti) ha bisogno di ricordare **fin dove ha già controllato**,
+per ripartire da lì la volta dopo. Per questo `cercaTutte()` chiama `quando_finestra_completata` ogni volta che ha
+letto per intero una finestra, anche se vuota: è il momento giusto per salvare il punto raggiunto.
+
+Esempio completo, con il punto raggiunto in un file JSON e le fatture salvate in una cartella:
+
+```php
+use Itajackass\ArubaFe\Eccezioni\ArubaException;
+use Itajackass\ArubaFe\Eccezioni\LimiteChiamate;
+use Itajackass\ArubaFe\Utilita;
+
+$fileStato = '/percorso/privato/ricevute-stato.json';
+$cartella  = '/percorso/privato/fatture-ricevute';
+
+// fin dove ho già controllato (la prima volta: gli ultimi 30 giorni)
+$stato = is_file($fileStato) ? json_decode(file_get_contents($fileStato), true) : [];
+$da = new DateTimeImmutable($stato['controllate_fino_al'] ?? '-30 days');
+
+$adesso = new DateTimeImmutable();
+
+// Il punto salvato non va mai oltre "adesso meno un giorno": così l'ultimo giorno si ricontrolla a ogni giro e una
+// fattura che Aruba rende visibile con qualche minuto di ritardo non va persa.
+$limite = $adesso->modify('-1 day');
+
+$ricevute = $client->fattureRicevute();
+
+$filtri = [
+    // obbligatori per gli account Premium (più aziende): la partita IVA dell'azienda che riceve
+    'receiverCountry' => 'IT',
+    'receiverVatcode' => '01234567890',
+];
+
+$opzioni = [
+    'quando_finestra_completata' => function (DateTimeImmutable $fine) use ($fileStato, $limite) {
+        $punto = $fine < $limite ? $fine : $limite;
+        file_put_contents($fileStato, json_encode(['controllate_fino_al' => $punto->format(DATE_ATOM)]), LOCK_EX);
+    },
+];
+
+try {
+    foreach ($ricevute->cercaTutte($da, $adesso, $filtri, $opzioni) as $lotto) {
+
+        // già scaricato in un giro precedente: nessuna chiamata
+        $destinazione = $cartella . '/' . $lotto['id'] . '.xml';
+        if (is_file($destinazione)) {
+            continue;
+        }
+
+        // nella ricerca il file non c'è: si chiede con il dettaglio
+        $dettaglio = $ricevute->dettaglio(['id' => $lotto['id']], ['includeUnsignedFile' => true]);
+
+        // unsignedFile: l'XML senza firma anche quando il fornitore ha mandato un .p7m
+        $base64 = !empty($dettaglio['unsignedFile']) ? $dettaglio['unsignedFile'] : $dettaglio['file'];
+
+        file_put_contents($destinazione, Utilita::decodificaFile($base64));
+
+        echo 'Scaricata ' . $lotto['filename'] . ' da ' . $lotto['sender']['description'] . PHP_EOL;
+    }
+
+} catch (LimiteChiamate $e) {
+    // 429: fermati e riprova al giro successivo. Il punto salvato è l'inizio della finestra non finita.
+} catch (ArubaException $e) {
+    // rete, login o risposta inattesa: come sopra, si riprende dal punto salvato
+}
+```
+
+Qui il controllo "già scaricata" è il file nella cartella; in un gestionale sarà di solito una query sul database con
+`$lotto['id']` (l'identificativo del file su Aruba).
+
+## Esito committente
+
+Solo per le fatture ricevute in formato **FPA12** (cioè dalla Pubblica Amministrazione), entro 15 giorni dalla
+ricezione. `filename` e `idSdi` sono quelli della fattura ricevuta (ricerca o dettaglio).
+
+```php
+use Itajackass\ArubaFe\Eccezioni\ErroreEsito;
+use Itajackass\ArubaFe\Servizi\FattureRicevute;
+
+try {
+    $risposta = $client->fattureRicevute()->inviaEsito(
+        $lotto['filename'],
+        (int) $lotto['idSdi'],
+        FattureRicevute::ESITO_RIFIUTATA,           // o ESITO_ACCETTATA
+        ['descrizione' => 'Manca il codice CIG']    // facoltativo, utile per il rifiuto
+    );
+
+    // più tardi: lo stato dell'esito inviato
+    $stato = $client->fattureRicevute()->statoEsito($risposta['esitoFileName']);
+
+} catch (ErroreEsito $e) {
+    echo $e->codiceAruba() . ': ' . $e->descrizioneAruba();
+}
+```
+
+## Ambiente demo e simulatore SdI
+
+Nell'ambiente demo nessuna fattura arriva allo SdI vero. Il simulatore permette di provare i flussi senza aspettare lo
+SdI: crea fatture ricevute finte e notifiche finte sulle fatture inviate.
+
+```php
+$demo = new Client('utente-demo', 'password-demo', Ambiente::DEMO);
+
+// una fattura ricevuta finta, intestata alla partita IVA indicata (arriva con la data di adesso)
+$demo->simulatore()->fatturaRicevuta('IT', '01234567890');
+
+// una notifica su una fattura inviata in demo: RC, NS, MC, AT, NE_EC01, NE_EC02 o DT
+$demo->simulatore()->notificaFatturaInviata($nomeFileAruba, 'RC');
+```
+
+Il simulatore rifiuta un client di produzione (`LogicException`) prima di fare qualsiasi chiamata.
+
+## Errori
+
+Tutti gli errori del package estendono `ArubaException`, con `statoHttp()` e `corpoRisposta()` per i dettagli.
+
+| Eccezione              | Quando                                                                                   |
+| ---------------------- | ---------------------------------------------------------------------------------------- |
+| `ErroreAutenticazione` | login o rinnovo del token rifiutato (credenziali errate, account disattivato)            |
+| `ErroreConnessione`    | Aruba non raggiungibile (rete, DNS, timeout, certificato SSL)                            |
+| `LimiteChiamate`       | HTTP 429, superato un limite di Aruba; `riprovaTraSecondi()` se Aruba lo indica          |
+| `ErroreRisposta`       | qualsiasi altra risposta di errore (400, 404, 500...) o risposta non leggibile           |
+| `ErroreInvio`          | `carica()` / `caricaFirmata()`: fattura rifiutata, con `codiceAruba()` e `descrizioneAruba()` |
+| `ErroreEsito`          | `inviaEsito()`: esito rifiutato, con `codiceAruba()` e `descrizioneAruba()`              |
+
+Gli argomenti sbagliati (chiave mancante, file oltre 5 MB, esito non valido) lanciano `InvalidArgumentException`
+prima di chiamare Aruba.
+
+## Limiti di Aruba
+
+Dalla documentazione ufficiale:
+
+| Limite                                                  | Valore                          |
+| ------------------------------------------------------- | ------------------------------- |
+| Login, per IP                                           | 1 al minuto                     |
+| Ricerche, per IP e per servizio (inviate, ricevute, notifiche) | 12 al minuto             |
+| Invio di fatture, per IP                                | 30 al minuto (non per chi ha un tier) |
+| Richieste, per account                                  | orarie e annuali, secondo il tier dell'account |
+| Download in blocco, per account                         | 100 al giorno                   |
+| Dimensione di un file                                   | 5 MB                            |
+
+Come aiuta il package:
+
+- **pausa tra le chiamate**: di default 5 secondi tra due chiamate dello stesso client, cioè 12 al minuto
+  (opzione `pausa_chiamate`);
+- **token riusato**: con `token` e `quando_cambia_token` il login si fa solo quando serve;
+- **nessun nuovo tentativo dopo un 429**: secondo la documentazione ogni chiamata respinta allunga il blocco, quindi il
+  package lancia subito `LimiteChiamate` e lascia a te decidere quando riprovare.
+
+Attenzione: i limiti per IP valgono per tutto il server. Se sullo stesso server girano più programmi (o più
+installazioni dello stesso gestionale) che chiamano Aruba nello stesso momento, i limiti li condividono.
+
 ## Opzioni del client
 
-| Opzione | Default | A cosa serve |
-|---|---|---|
-| `token` | null | token salvato in precedenza |
-| `quando_cambia_token` | - | `callable(Token)`, dopo ogni login o rinnovo |
-| `pausa_chiamate` | 5 | secondi minimi tra due chiamate dello stesso client (12 al minuto) |
-| `margine_token` | 300 | secondi prima della scadenza in cui il token si rinnova |
-| `timeout` | 30 | secondi per richiesta |
-| `file_ca` | - | `cacert.pem` da usare se il server non ha i certificati delle CA |
-| `verifica_ssl` | true | false per non verificare il certificato di Aruba: sconsigliato, nella login passano le credenziali |
-| `trasporto` | cURL | un'implementazione di `Http\Trasporto` al posto di cURL (test, proxy, log, regole proprie sulle chiamate) |
+Quarto argomento del costruttore, tutte facoltative:
 
-## Comportamento
+| Opzione               | Default | A cosa serve                                                                                     |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `token`               | null    | token salvato in precedenza ([Il token di accesso](#il-token-di-accesso))                         |
+| `quando_cambia_token` | -       | `function (Token $token)`, chiamata dopo ogni login o rinnovo per salvare il token               |
+| `pausa_chiamate`      | 5       | secondi minimi tra due chiamate dello stesso client; 0 per nessuna pausa                         |
+| `margine_token`       | 300     | secondi prima della scadenza in cui il token si rinnova già                                      |
+| `timeout`             | 30      | secondi massimi per ogni richiesta                                                               |
+| `file_ca`             | -       | percorso di un `cacert.pem`, se il server non ha i certificati delle autorità                    |
+| `verifica_ssl`        | true    | false per non verificare il certificato di Aruba: sconsigliato, nel login passano le credenziali |
+| `trasporto`           | cURL    | un'implementazione di `Http\Trasporto` al posto di cURL (test, proxy, log delle chiamate)        |
+| `orologio`, `attesa`  | -       | solo per i test: sostituiscono `microtime()` e `usleep()`                                        |
 
-- **Token**: lo riusa finché mancano più di 5 minuti alla scadenza, poi lo rinnova con il refresh token (valido fino a
-  30 minuti dopo la scadenza), altrimenti nuovo login. Se un servizio risponde 401, un nuovo login e una sola
-  ripetizione.
-- **429**: eccezione `LimiteChiamate`, nessuna ripetizione automatica.
-- **SSL**: certificato verificato (salvo `verifica_ssl` false). Su Windows senza `curl.cainfo` usa l'archivio
-  certificati di Windows, quindi funziona anche su WAMP senza configurare niente.
-- **Date**: inviate in UTC nel formato `2026-11-26T09:18:52.904Z`. Le finestre si calcolano in UTC (48 ore esatte
-  anche al cambio dell'ora legale).
+## Tutti i metodi
 
-## Limiti di Aruba (documentazione)
+| Metodo                                                     | Endpoint Aruba                                                                         |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `account()->userInfo()`                                    | `GET /auth/userInfo`                                                                   |
+| `account()->multicedenti()`, `multicedente($id)`           | `GET /auth/multicedenti`, `/auth/multicedenti/{id}` (account Premium)                  |
+| `fattureRicevute()->cerca()` / `fattureInviate()->cerca()` | `GET /api/v2/invoices-in` / `invoices-out` (una pagina, al massimo 2 giorni)           |
+| `->cercaTutte()`                                           | la stessa ricerca su un periodo qualsiasi, a finestre di 2 giorni, tutte le pagine     |
+| `->dettaglio(['id' => ...])`                               | `GET .../detail` (oppure `filename` o `idSdi`)                                         |
+| `->notifiche(['filename' => ...])`                         | `GET .../notifications` (oppure `id`)                                                  |
+| `->dettaglioNotifica($filename)`                           | `GET .../notifications/detail`                                                         |
+| `->zip([...])`, `->pdd([...])`                             | `GET .../zip`, `.../pdd` (`pdd` restituisce null se non è ancora disponibile)          |
+| `fattureInviate()->carica($xml)`                           | `POST /services/invoice/upload` (XML non firmato)                                      |
+| `fattureInviate()->caricaFirmata($file)`                   | `POST /services/invoice/uploadSigned` (`.xml.p7m` CAdES o `.xml` XAdES)                |
+| `fattureRicevute()->inviaEsito($filename, $idSdi, $esito)` | `POST /services/invoice/in/sendEsitoCommittente`                                       |
+| `fattureRicevute()->statoEsito($esitoFileName)`            | `GET /services/invoice/in/sendEsitoCommittente/{filename}`                             |
+| `simulatore()->fatturaRicevuta($paese, $partitaIva)`       | `POST /services/sdisimulator/invoiceIn` (solo demo)                                    |
+| `simulatore()->notificaFatturaInviata($file, $tipo)`       | `POST /services/sdisimulator/notificationOut` (solo demo)                              |
 
-Per IP: 1 login al minuto, 12 ricerche al minuto per servizio, upload 30 al minuto. Per account: richieste orarie
-secondo il tier, 100 download al giorno. File al massimo 5 MB.
+Per un endpoint non ancora coperto, `get()` e `post()` del client sono pubblici e gestiscono token, pausa e errori:
 
-## Da verificare con le chiamate vere
+```php
+$risposta = $client->get(Ambiente::HOST_WS, '/api/v2/invoices-in/detail', ['id' => $id])->json();
+```
 
-- che la ricerca v2 accetti davvero intervalli fino a 2 giorni esatti (opzione `giorni_finestra` per ridurli);
-- il formato delle date accettato (la documentazione mostra solo esempi);
-- `signed` nel dettaglio delle ricevute: testo `"true"`/`"false"` secondo la documentazione.
-- caricamento: se un rifiuto arriva con HTTP 200 o con un codice di errore (il package gestisce i due casi).
-- **`dryRun`: nella demo (prova del 18/12/2026) ha CARICATO la fattura**: errorCode 0000, nome file assegnato, fattura
-  nelle inviate con stato "Inviata"; il caricamento vero dello stesso file ha poi dato 0034. Confermato con una
-  seconda fattura, solo con dryRun e senza caricamento: è comparsa nel pannello di Aruba. Il corpo mandato è quello
-  della documentazione v2 (`"dryRun": true`, booleano). Da chiarire con Aruba prima di usarlo in produzione, dove
-  la fattura arriverebbe allo SdI.
+Non sono coperti: le comunicazioni (liquidazioni IVA, dati fatture), i download in blocco e le callback.
 
-## Prove
+## Dettagli tecnici
 
-- `php test/test-offline.php`: test della logica con un trasporto finto, senza rete. Con `--tls` prova anche
-  l'handshake con `demows` (nessuna credenziale).
+- **Token**: riusato finché mancano più di 5 minuti alla scadenza, poi rinnovato con il refresh token (valido fino a
+  30 minuti dopo la scadenza), altrimenti nuovo login. Se un servizio risponde 401: un nuovo login e una sola
+  ripetizione della chiamata.
+- **Date**: mandate ad Aruba in UTC (`2026-11-26T09:18:52.904Z`); puoi passare `DateTimeInterface` con qualsiasi fuso
+  orario. Le finestre si calcolano in UTC: sempre 48 ore esatte, anche al cambio dell'ora legale. Le date nelle
+  risposte sono come le scrive Aruba: convertile nel tuo fuso prima di salvarle.
+- **File**: `file`, `unsignedFile` e `pdfFile` arrivano in base64; `Utilita::decodificaFile()` li decodifica e gestisce
+  anche i file codificati due volte.
+- **SSL**: il certificato di Aruba è sempre verificato (salvo `verifica_ssl` false). Su Windows, se PHP non ha
+  `curl.cainfo` impostato, usa l'archivio dei certificati di Windows: funziona anche su WAMP/XAMPP senza configurare
+  niente.
+
+## Avvertenze
+
+- **`dryRun` lascia traccia su Aruba**: la fattura controllata non va allo SdI ma resta tra le inviate con stato
+  "Inviata" (vedi [Solo controlli: `dryRun`](#solo-controlli-dryrun)).
+- **Nell'ambiente demo i limiti non sono applicati**: decine di ricerche in pochi secondi non danno 429. Il
+  comportamento in caso di limite si può provare solo con un trasporto finto (vedi [Test](#test)).
+- Alcuni campi sono descritti nella documentazione solo con un esempio; il package restituisce le risposte senza
+  trasformarle proprio per non dipendere da quei dettagli.
+
+## Test
+
+```bash
+php test/test-offline.php
+```
+
+Prova la logica del package con un trasporto finto, senza rete e senza credenziali. Con `--tls` prova anche la
+connessione sicura con il server demo di Aruba.
 
 ## Licenza
 
-MIT, vedi [LICENSE](LICENSE). Il package non è un prodotto di Aruba né è collegato ad Aruba.
+MIT, vedi [LICENSE](LICENSE).
