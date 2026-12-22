@@ -18,11 +18,15 @@ final class Token
 	/** Formato della scadenza in toArray() / daArray(): data e ora UTC. */
 	public const FORMATO_SCADENZA = 'Y-m-d H:i:s';
 
+	/** Durata dell'access token secondo la documentazione di Aruba (30 minuti), usata se la risposta non la indica. */
+	private const DURATA_PREDEFINITA = 1800;
+
 	private string $accessToken;
 	private string $refreshToken;
 	private \DateTimeImmutable $scadenza;
 
-	public function __construct(string $accessToken, string $refreshToken, \DateTimeInterface $scadenza)
+	// #[\SensitiveParameter] (da PHP 8.2): i valori non compaiono nella traccia di un'eccezione, vedi Client
+	public function __construct(#[\SensitiveParameter] string $accessToken, #[\SensitiveParameter] string $refreshToken, \DateTimeInterface $scadenza)
 	{
 		$this->accessToken = $accessToken;
 		$this->refreshToken = $refreshToken;
@@ -30,46 +34,96 @@ final class Token
 	}
 
 	/**
-	 * Token dalla risposta di /auth/signin. La scadenza si prende da ".expires" (es. "Thu, 26 Nov 2026 09:18:53 GMT");
-	 * se manca o non si legge, da "expires_in" (secondi) contati da adesso.
+	 * Token dalla risposta di /auth/signin. La scadenza è l'ora di questo computer ($adesso) più la durata del token:
+	 * "expires_in" (secondi); se manca, la differenza tra ".expires" e ".issued"; se mancano anche quelle, i 30 minuti
+	 * della documentazione di Aruba.
+	 *
+	 * L'ora assoluta di ".expires" non si usa apposta: è l'orologio di Aruba, e isUtilizzabile() la confronterebbe con
+	 * l'orologio di questo computer. Con un server avanti di mezz'ora ogni token nuovo risulterebbe già scaduto: un
+	 * login a ogni chiamata, quindi il blocco per troppi login (1 al minuto). Contando la durata dall'ora locale
+	 * l'orologio può essere sbagliato quanto vuole, purché scorra.
 	 */
-	public static function daRispostaAruba(array $risposta, ?\DateTimeImmutable $adesso = null): self
+	public static function daRispostaAruba(#[\SensitiveParameter] array $risposta, ?\DateTimeImmutable $adesso = null): self
 	{
 		$accessToken = (string) ($risposta['access_token'] ?? '');
 		if ($accessToken === '') {
 			throw new ErroreAutenticazione('La risposta del login di Aruba non contiene access_token');
 		}
 
-		$scadenza = null;
-		if (!empty($risposta['.expires'])) {
-			try {
-				$scadenza = new \DateTimeImmutable((string) $risposta['.expires']);
-			} catch (\Exception $e) {
-				$scadenza = null;
-			}
-		}
-		if ($scadenza === null) {
-			$adesso = $adesso ?? new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
-			$scadenza = $adesso->modify('+' . (int) ($risposta['expires_in'] ?? 1800) . ' seconds');
+		$adesso = $adesso ?? new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+
+		return new self($accessToken, (string) ($risposta['refresh_token'] ?? ''), $adesso->modify('+' . self::durataSecondi($risposta) . ' seconds'));
+	}
+
+	/** Durata dell'access token in secondi, dalla risposta di /auth/signin (vedi daRispostaAruba). */
+	private static function durataSecondi(#[\SensitiveParameter] array $risposta): int
+	{
+		$durata = $risposta['expires_in'] ?? null;
+		if ((is_int($durata) || (is_string($durata) && preg_match('/^\d+$/', $durata) === 1)) && (int) $durata > 0) {
+			return (int) $durata;
 		}
 
-		return new self($accessToken, (string) ($risposta['refresh_token'] ?? ''), $scadenza);
+		// ".issued" e ".expires" sono sullo stesso orologio (quello di Aruba): la differenza è la durata
+		if (!empty($risposta['.issued']) && !empty($risposta['.expires'])) {
+			try {
+				$durata = (new \DateTimeImmutable((string) $risposta['.expires']))->getTimestamp()
+					- (new \DateTimeImmutable((string) $risposta['.issued']))->getTimestamp();
+				if ($durata > 0) {
+					return $durata;
+				}
+			} catch (\Exception $e) {
+				// date non leggibili: si usa il valore della documentazione
+			}
+		}
+
+		return self::DURATA_PREDEFINITA;
 	}
 
 	/**
 	 * Token da un array salvato con toArray(). Restituisce null se manca l'access token o la scadenza non si legge:
 	 * in quel caso il client farà un nuovo login.
+	 *
+	 * Restituisce null, senza errori, anche quando $dati non è un array: è quello che arriva da una lettura andata
+	 * a vuoto (json_decode() di un file rovinato dà null, PDO::fetch() senza righe dà false). Un token salvato male
+	 * non deve fermare il programma con un TypeError: basta rifare il login.
+	 *
+	 * @param array|null|false|mixed $dati access_token, refresh_token, scadenza (UTC, "Y-m-d H:i:s")
 	 */
-	public static function daArray(array $dati): ?self
+	public static function daArray(#[\SensitiveParameter] mixed $dati): ?self
 	{
-		$accessToken = (string) ($dati['access_token'] ?? '');
-		$scadenza = \DateTimeImmutable::createFromFormat('!' . self::FORMATO_SCADENZA, (string) ($dati['scadenza'] ?? ''), new \DateTimeZone('UTC'));
+		if (!is_array($dati)) {
+			return null;
+		}
+
+		// un valore che non è un testo (es. un array) vale come mancante, invece di un avviso "Array to string"
+		$testo = static function (string $campo) use ($dati): string {
+			return is_scalar($dati[$campo] ?? null) ? (string) $dati[$campo] : '';
+		};
+
+		$accessToken = $testo('access_token');
+		$scadenza = \DateTimeImmutable::createFromFormat('!' . self::FORMATO_SCADENZA, $testo('scadenza'), new \DateTimeZone('UTC'));
 		if ($accessToken === '' || $scadenza === false) {
 			return null;
 		}
-		return new self($accessToken, (string) ($dati['refresh_token'] ?? ''), $scadenza);
+
+		return new self($accessToken, $testo('refresh_token'), $scadenza);
 	}
 
+	/**
+	 * Quello che mostrano print_r() e var_dump(): la scadenza sì, i due token no. Chi ha l'access token legge e
+	 * invia fatture per mezz'ora, quindi non deve finire in un log o in una pagina di errore. Per salvarlo c'è
+	 * toArray(), che li contiene.
+	 */
+	public function __debugInfo(): array
+	{
+		return [
+			'accessToken' => '(nascosto)',
+			'refreshToken' => $this->refreshToken !== '' ? '(nascosto)' : '(assente)',
+			'scadenza' => $this->scadenza->format(self::FORMATO_SCADENZA) . ' UTC',
+		];
+	}
+
+	/** I tre valori da salvare (access_token, refresh_token, scadenza UTC), da rileggere con daArray(). */
 	public function toArray(): array
 	{
 		return [

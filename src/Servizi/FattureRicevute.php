@@ -12,6 +12,8 @@ use Itajackass\ArubaFe\Eccezioni\ErroreRisposta;
  *
  * Filtri di ricerca (nomi di Aruba): receiverCountry e receiverVatcode (obbligatori per gli account Premium, cioè con
  * più cedenti), senderCountry, senderVatcode, senderFiscalcode, documentType, modifiedStartDate, modifiedEndDate.
+ * Un nome fuori da questo elenco (es. senderVatcod) è rifiutato prima di chiamare Aruba, che lo ignorerebbe senza
+ * errori; le maiuscole non contano (senderVatCode vale senderVatcode), come per Aruba. "status" vale solo per le fatture inviate.
  *
  * Nell'elenco i file non ci sono (file = null): il contenuto si chiede con dettaglio(). Con
  * ['includeUnsignedFile' => true] il dettaglio contiene anche unsignedFile, l'XML senza firma (signed dice se
@@ -41,6 +43,16 @@ final class FattureRicevute extends RicercaFatture
 		return ['includeFile', 'includePdf', 'includeUnsignedFile'];
 	}
 
+	protected function filtriRicerca(): array
+	{
+		return ['receiverCountry', 'receiverVatcode', 'senderCountry', 'senderVatcode', 'senderFiscalcode', 'documentType', 'modifiedStartDate', 'modifiedEndDate'];
+	}
+
+	protected function nomeFatture(): string
+	{
+		return 'delle fatture ricevute';
+	}
+
 	/**
 	 * Manda allo SdI l'esito committente (accettazione o rifiuto) di una fattura ricevuta.
 	 *
@@ -54,6 +66,8 @@ final class FattureRicevute extends RicercaFatture
 	 * @param array $altri facoltativi: numero, anno, posizione, descrizione, messageId
 	 * @return array errorCode ("000"), errorDescription, esitoFileName (nome del file dell'esito, per statoEsito())
 	 * @throws ErroreEsito se Aruba rifiuta l'esito
+	 * @throws \Itajackass\ArubaFe\Eccezioni\InvioIncerto se la richiesta è partita ma non si sa se Aruba l'ha
+	 *         registrata: prima di ripeterla guardare lo stato della fattura
 	 */
 	public function inviaEsito(string $filename, int $idSdi, string $esito, array $altri = []): array
 	{
@@ -83,7 +97,7 @@ final class FattureRicevute extends RicercaFatture
 			if (is_array($dati) && !empty($dati['errorCode'])) {
 				throw new ErroreEsito((string) $dati['errorCode'], (string) ($dati['errorDescription'] ?? ''), $e->statoHttp(), $e->corpoRisposta());
 			}
-			throw $e;
+			throw $this->erroreScrittura($e);
 		}
 
 		$dati = $risposta->json();

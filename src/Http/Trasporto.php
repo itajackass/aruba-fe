@@ -9,8 +9,13 @@ namespace Itajackass\ArubaFe\Http;
 interface Trasporto
 {
 	/**
-	 * @param string[] $intestazioni righe "Nome: valore"
-	 * @throws \Itajackass\ArubaFe\Eccezioni\ErroreConnessione se la risposta non arriva
+	 * @param string[] $intestazioni righe "Nome: valore". Contengono il token ("Authorization: Bearer ...") e, nel
+	 *                               login, $corpo contiene la password: chi scrive un trasporto suo non li scriva nei
+	 *                               log e li segni con #[\SensitiveParameter] (come TrasportoCurl), perché
+	 *                               l'attributo non si eredita dall'interfaccia
+	 * @throws \Itajackass\ArubaFe\Eccezioni\ErroreConnessione se la risposta non arriva. Il secondo argomento
+	 *         dell'eccezione dice se la richiesta era già partita (true), non è mai partita (false) o non si sa (null):
+	 *         con false il client sa che un invio non è arrivato di sicuro, negli altri casi lancia InvioIncerto
 	 */
 	public function invia(string $metodo, string $url, array $intestazioni, ?string $corpo, int $timeoutSecondi): Risposta;
 }

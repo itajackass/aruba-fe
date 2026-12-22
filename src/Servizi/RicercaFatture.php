@@ -5,6 +5,8 @@ namespace Itajackass\ArubaFe\Servizi;
 use Itajackass\ArubaFe\Ambiente;
 use Itajackass\ArubaFe\Client;
 use Itajackass\ArubaFe\Eccezioni\ErroreRisposta;
+use Itajackass\ArubaFe\Eccezioni\InvioIncerto;
+use Itajackass\ArubaFe\Opzioni;
 use Itajackass\ArubaFe\Utilita;
 
 /**
@@ -29,15 +31,30 @@ abstract class RicercaFatture
 	/** Opzioni booleane accettate da detail. */
 	abstract protected function opzioniDettaglio(): array;
 
+	/** Nomi dei filtri accettati dalla ricerca (documentazione v2, tabella "Request parameters" di findInvoices). */
+	abstract protected function filtriRicerca(): array;
+
+	/** Come chiamare queste fatture in un messaggio di errore, es. "delle fatture ricevute". */
+	abstract protected function nomeFatture(): string;
+
+	/** Filtri che sono date: si possono passare come DateTimeInterface. */
+	private const FILTRI_DATA = ['modifiedStartDate', 'modifiedEndDate'];
+
+	/** Parametri della ricerca che non sono filtri: li scrive il package dagli argomenti di cerca(). */
+	private const PARAMETRI_RISERVATI = ['creationStartDate', 'creationEndDate', 'page', 'size'];
+
 	/**
 	 * Una pagina di ricerca (findInvoices). Aruba vuole l'intervallo di creazione (data di arrivo sul portale) e
 	 * accetta al massimo 2 giorni: per intervalli più lunghi usare cercaTutte().
 	 *
-	 * @param array $filtri altri parametri con i nomi di Aruba (vedi le classi figlie); le date si possono passare
-	 *                      come DateTimeInterface
+	 * @param array $filtri altri parametri con i nomi di Aruba (vedi le classi figlie; le maiuscole non contano); le date
+	 *                      (modifiedStartDate, modifiedEndDate) si possono passare come DateTimeInterface. Un filtro
+	 *                      null o "" non si manda
 	 * @param int $pagina da 1
 	 * @param int $dimensione da 1 a 100
 	 * @return array pagina di Aruba: content[], totalPages, totalElements, number, size, first, last, numberOfElements
+	 * @throws \InvalidArgumentException filtro sconosciuto o con un valore non ammesso, pagina o dimensione fuori
+	 *                                   dai limiti: prima di chiamare Aruba
 	 */
 	public function cerca(\DateTimeInterface $da, \DateTimeInterface $a, array $filtri = [], int $pagina = 1, int $dimensione = 100): array
 	{
@@ -45,13 +62,7 @@ abstract class RicercaFatture
 			throw new \InvalidArgumentException('Pagina da 1 in su, dimensione da 1 a 100');
 		}
 
-		foreach ($filtri as $nome => $valore) {
-			if ($valore instanceof \DateTimeInterface) {
-				$filtri[$nome] = Utilita::dataIso($valore);
-			}
-		}
-
-		return $this->client->get(Ambiente::HOST_WS, $this->percorso(), array_merge($filtri, [
+		return $this->client->get(Ambiente::HOST_WS, $this->percorso(), array_merge($this->controllaFiltri($filtri), [
 			'creationStartDate' => Utilita::dataIso($da),
 			'creationEndDate' => Utilita::dataIso($a),
 			'page' => $pagina,
@@ -72,12 +83,22 @@ abstract class RicercaFatture
 	 *                               punto raggiunto, così una finestra senza fatture non blocca il recupero
 	 *
 	 * Se il ciclo che legge si interrompe a metà (break, eccezione) la finestra in corso non risulta completata.
+	 *
+	 * @throws \InvalidArgumentException opzione sconosciuta o con un valore del tipo sbagliato. Come ogni errore di
+	 *                                   un generator, esce alla prima lettura (il primo giro del foreach), non alla
+	 *                                   chiamata di cercaTutte()
 	 */
 	public function cercaTutte(\DateTimeInterface $da, \DateTimeInterface $a, array $filtri = [], array $opzioni = []): \Generator
 	{
-		$giorni = (int) ($opzioni['giorni_finestra'] ?? 2);
-		$dimensione = (int) ($opzioni['dimensione'] ?? 100);
-		$quandoFinestraCompletata = $opzioni['quando_finestra_completata'] ?? null;
+		// un nome scritto male non deve passare in silenzio: con "quando_finestra_completa" il punto raggiunto non
+		// si salverebbe mai, senza nessun errore
+		Opzioni::controllaNomi($opzioni, ['giorni_finestra', 'dimensione', 'quando_finestra_completata'], 'di cercaTutte()');
+		$giorni = Opzioni::numero($opzioni, 'giorni_finestra', 2, 1, true);
+		$dimensione = Opzioni::numero($opzioni, 'dimensione', 100, 1, true);
+		$quandoFinestraCompletata = Opzioni::funzione($opzioni, 'quando_finestra_completata');
+		// i filtri si controllano anche qui, non solo in cerca(): con un intervallo vuoto (nessuna finestra) cerca()
+		// non viene chiamata e un filtro sbagliato passerebbe senza errori
+		$filtri = $this->controllaFiltri($filtri);
 		$visti = [];
 
 		foreach (Utilita::finestre($da, $a, $giorni) as [$inizio, $fine]) {
@@ -104,6 +125,63 @@ abstract class RicercaFatture
 				$quandoFinestraCompletata($fine);
 			}
 		}
+	}
+
+	/**
+	 * Controlla i filtri di ricerca e converte le date. Un nome fuori dall'elenco della documentazione si rifiuta qui,
+	 * invece di mandarlo ad Aruba, perché Aruba ignora in silenzio i parametri che non conosce (provato sulla demo,
+	 * dicembre 2026): con "senderVatcod" o "partitaIva" risponde con le fatture di tutti i fornitori, senza errori.
+	 *
+	 * Le maiuscole invece non contano, come per Aruba ("senderVatCode" filtra come "senderVatcode"): il nome viene
+	 * riportato a quello della documentazione. È un errore facile, perché nelle risposte i campi sono vatCode e
+	 * fiscalCode.
+	 *
+	 * @return array filtri pronti per la richiesta (le date in ISO 8601 UTC)
+	 */
+	private function controllaFiltri(array $filtri): array
+	{
+		// nome in minuscolo => nome della documentazione, per i filtri e per i parametri riservati
+		$nomi = [];
+		foreach (array_merge($this->filtriRicerca(), self::PARAMETRI_RISERVATI) as $nome) {
+			$nomi[strtolower($nome)] = $nome;
+		}
+
+		$ricevuti = $filtri;
+		$filtri = [];
+		foreach ($ricevuti as $nome => $valore) {
+			$nome = $nomi[strtolower((string) $nome)] ?? $nome;
+			if (array_key_exists($nome, $filtri)) {
+				// es. senderVatcode e senderVatCode insieme: per Aruba sono lo stesso parametro
+				throw new \InvalidArgumentException('Il filtro "' . $nome . '" è indicato due volte (le maiuscole non contano)');
+			}
+			$filtri[$nome] = $valore;
+		}
+
+		foreach (self::PARAMETRI_RISERVATI as $riservato) {
+			if (array_key_exists($riservato, $filtri)) {
+				throw new \InvalidArgumentException(
+					'"' . $riservato . '" non si passa tra i filtri: l\'intervallo di creazione, la pagina e la dimensione '
+					. 'sono gli argomenti di cerca() (in cercaTutte() le due date e l\'opzione "dimensione")'
+				);
+			}
+		}
+
+		Opzioni::controllaNomi($filtri, $this->filtriRicerca(), 'di ricerca ' . $this->nomeFatture(), Opzioni::PAROLE_FILTRI);
+
+		foreach ($filtri as $nome => $valore) {
+			if ($valore instanceof \DateTimeInterface && in_array($nome, self::FILTRI_DATA, true)) {
+				$filtri[$nome] = Utilita::dataIso($valore);
+			} elseif ($valore !== null && !is_string($valore) && !is_int($valore)) {
+				// un array diventerebbe nome[0]=..., un booleano "1" o "": parametri che Aruba ignora o non capisce
+				throw new \InvalidArgumentException(
+					'Il filtro "' . $nome . '" deve essere una stringa'
+					. (in_array($nome, self::FILTRI_DATA, true) ? ' o una data (DateTimeInterface)' : '')
+					. '. Valore ricevuto: ' . get_debug_type($valore)
+				);
+			}
+		}
+
+		return $filtri;
 	}
 
 	/**
@@ -175,6 +253,26 @@ abstract class RicercaFatture
 			}
 			throw $e;
 		}
+	}
+
+	/**
+	 * Errore di Aruba in risposta a una scrittura (invio di una fattura o di un esito) quando non c'è un suo codice di
+	 * errore: con 500, 502 e 504 l'errore può essere nato dopo che la richiesta è stata registrata (504 = il server
+	 * dietro non ha risposto in tempo), quindi l'esito è incerto. Gli altri (400, 403, 413, 503 servizio non
+	 * disponibile...) dicono che non è stata eseguita e restano ErroreRisposta.
+	 */
+	protected function erroreScrittura(ErroreRisposta $e): \Throwable
+	{
+		if (in_array($e->statoHttp(), [500, 502, 504], true)) {
+			return new InvioIncerto(
+				'Aruba ha risposto con un errore del server (HTTP ' . $e->statoHttp() . '): non si sa se ha registrato la richiesta. '
+				. 'Non ripeterla senza aver controllato',
+				$e->statoHttp(),
+				$e->corpoRisposta(),
+				$e
+			);
+		}
+		return $e;
 	}
 
 	/** Controlla che ci sia esattamente una chiave tra quelle ammesse e non vuota. */

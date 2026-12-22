@@ -28,6 +28,7 @@ Il package non salva niente da solo, né su database né su file: restituisce i 
 - [Ambiente demo e simulatore SdI](#ambiente-demo-e-simulatore-sdi)
 - [Errori](#errori)
 - [Limiti di Aruba](#limiti-di-aruba)
+- [Filtri di ricerca](#filtri-di-ricerca)
 - [Opzioni del client](#opzioni-del-client)
 - [Tutti i metodi](#tutti-i-metodi)
 - [Dettagli tecnici](#dettagli-tecnici)
@@ -113,7 +114,8 @@ $dati = $token->toArray();
 ```
 
 `Token::daArray($array)` fa il contrario: riceve lo stesso array e restituisce il `Token`, oppure `null` se manca
-l'access token o la scadenza non si legge (in quel caso il client fa un nuovo login). Le chiavi sono sempre quelle tre:
+l'access token o la scadenza non si legge (in quel caso il client fa un nuovo login). Restituisce `null` anche se
+riceve `null` o `false` al posto dell'array, cioè una lettura andata a vuoto. Le chiavi sono sempre quelle tre:
 puoi salvarle come preferisci (un file, tre colonne di una tabella, una sessione) purché tu le rimetta nell'array con
 gli stessi nomi.
 
@@ -137,7 +139,8 @@ $fileToken = '/percorso/privato/aruba-token.json';
 
 $tokenSalvato = null;
 if (is_file($fileToken)) {
-    $tokenSalvato = Token::daArray(json_decode(file_get_contents($fileToken), true) ?: []);
+    // se il file è rovinato json_decode() dà null e daArray() restituisce null: il client farà il login
+    $tokenSalvato = Token::daArray(json_decode(file_get_contents($fileToken), true));
 }
 
 $client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
@@ -156,7 +159,7 @@ $client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
 $riga = $pdo->query('SELECT access_token, refresh_token, scadenza FROM aruba_token WHERE id = 1')->fetch(PDO::FETCH_ASSOC);
 
 $client = new Client('utente-aruba', 'password-aruba', Ambiente::PRODUZIONE, [
-    'token' => $riga ? Token::daArray($riga) : null,
+    'token' => Token::daArray($riga),   // senza righe fetch() dà false e daArray() restituisce null
     'quando_cambia_token' => function (Token $tokenNuovo) use ($pdo) {
         // scrittura: una riga sola, sostituita a ogni login o rinnovo
         $dati = $tokenNuovo->toArray();
@@ -194,11 +197,60 @@ try {
 Codici di errore frequenti: `0092` XML non valido (schema), `0094` IdTrasmittente diverso da quello di Aruba
 (IT01879020517), `0034` file già inviato.
 
-Per un file già firmato (`.xml.p7m` CAdES o `.xml` XAdES) usa `caricaFirmata($contenutoBinario)`. Entrambi i metodi
-rifiutano, senza chiamare Aruba, un file oltre 5 MB.
+Per un file già firmato (`.xml.p7m` CAdES o `.xml` XAdES) usa `caricaFirmata($contenutoBinario)`.
+
+Entrambi i metodi fermano, senza chiamare Aruba, un file vuoto o oltre 5 MB. Anche questo è un `ErroreInvio`, con
+il codice che darebbe Aruba (`0002` file mancante, `0033` file troppo grande): lo stesso `catch` vale per tutti i
+casi in cui la fattura non è partita. Si riconosce da `statoHttp()` null.
 
 > **Attenzione**: con un client di produzione la fattura arriva davvero allo SdI e al cliente. Per le prove usa
 > l'ambiente demo.
+
+### Quando non si sa se la fattura è arrivata: `InvioIncerto`
+
+Può succedere che la fattura parta ma la risposta di Aruba non arrivi (timeout, connessione caduta), oppure che Aruba
+risponda con un errore del server (HTTP 500, 502, 504) senza un suo codice. In questi casi **Aruba può aver ricevuto
+la fattura lo stesso**, e il package lancia `InvioIncerto` al posto di un generico errore di connessione.
+
+Dopo un `InvioIncerto` **non ricaricare subito la fattura**: se la prima è arrivata, la seconda viene rifiutata come
+duplicata e intanto non hai il nome del file della prima. Segna la fattura come "da controllare" e cercala tra le
+inviate:
+
+```php
+use Itajackass\ArubaFe\Eccezioni\ErroreInvio;
+use Itajackass\ArubaFe\Eccezioni\InvioIncerto;
+
+$numeroFattura = '2026/00123';                          // il <Numero> scritto nell'XML
+$primaDellInvio = new DateTimeImmutable('-5 minutes');  // qualche minuto di margine
+
+try {
+    $nomeFileAruba = $client->fattureInviate()->carica($xml)['uploadFileName'];
+
+} catch (ErroreInvio $e) {
+    // rifiuto certo: la fattura NON è partita, si può correggere e rimandare
+
+} catch (InvioIncerto $e) {
+    // esito sconosciuto: si guarda se su Aruba è comparsa una fattura con quel numero
+    $nomeFileAruba = null;
+    $filtri = ['senderCountry' => 'IT', 'senderVatcode' => '01234567890'];   // il cedente (la tua partita IVA)
+
+    foreach ($client->fattureInviate()->cercaTutte($primaDellInvio, new DateTimeImmutable(), $filtri) as $lotto) {
+        foreach ($lotto['invoices'] as $fattura) {
+            if ($fattura['number'] === $numeroFattura) {
+                $nomeFileAruba = $lotto['filename'];    // è arrivata: questo è il nome da salvare
+            }
+        }
+    }
+
+    // $nomeFileAruba ancora null: non risulta. Aruba può metterci qualche minuto a mostrarla: prima di
+    // rimandarla ripeti la ricerca più tardi (o controlla sul portale).
+}
+```
+
+Anche la ricerca può fallire (la rete è la stessa): in quel caso lascia la fattura "da controllare" e riprova dopo.
+
+Un `ErroreConnessione` da `carica()` significa invece che la richiesta **non è mai partita** (Aruba non
+raggiungibile): la fattura non è arrivata e si può riprovare. Lo stesso vale per `inviaEsito()`.
 
 ### Solo controlli: `dryRun`
 
@@ -374,19 +426,24 @@ Il simulatore rifiuta un client di produzione (`LogicException`) prima di fare q
 
 ## Errori
 
-Tutti gli errori del package estendono `ArubaException`, con `statoHttp()` e `corpoRisposta()` per i dettagli.
+Tutto quello che può andare storto mentre il programma gira (rete, risposte di Aruba, fatture rifiutate, file non
+validi) è un `ArubaException`, con `statoHttp()` e `corpoRisposta()` per i dettagli: un solo
+`catch (ArubaException $e)` li prende tutti.
 
 | Eccezione              | Quando                                                                                   |
 | ---------------------- | ---------------------------------------------------------------------------------------- |
-| `ErroreAutenticazione` | login o rinnovo del token rifiutato (credenziali errate, account disattivato)            |
-| `ErroreConnessione`    | Aruba non raggiungibile (rete, DNS, timeout, certificato SSL)                            |
+| `ErroreAutenticazione` | login o rinnovo del token rifiutato da Aruba (credenziali errate, account disattivato)   |
+| `LoginNonDisponibile`  | login o rinnovo non riuscito per un guasto di Aruba (HTTP 5xx, risposta senza token): le credenziali possono essere giuste, riprova più tardi. È un `ErroreRisposta` |
+| `ErroreConnessione`    | Aruba non raggiungibile (rete, DNS, timeout, certificato SSL). Da un invio: la richiesta non è mai partita |
+| `InvioIncerto`         | invio di una fattura o di un esito partito, ma non si sa se Aruba l'ha registrato: risposta non arrivata o HTTP 500 / 502 / 504. [Non ripeterlo senza controllare](#quando-non-si-sa-se-la-fattura-è-arrivata-invioincerto) |
 | `LimiteChiamate`       | HTTP 429, superato un limite di Aruba; `riprovaTraSecondi()` se Aruba lo indica          |
-| `ErroreRisposta`       | qualsiasi altra risposta di errore (400, 404, 500...) o risposta non leggibile           |
-| `ErroreInvio`          | `carica()` / `caricaFirmata()`: fattura rifiutata, con `codiceAruba()` e `descrizioneAruba()` |
+| `ErroreRisposta`       | qualsiasi altra risposta di errore (400, 404, 500...) o risposta non leggibile (non JSON, file non in base64 in `Utilita::decodificaFile()`) |
+| `ErroreInvio`          | `carica()` / `caricaFirmata()`: fattura rifiutata da Aruba, oppure file vuoto o oltre 5 MB fermato dal package; con `codiceAruba()` e `descrizioneAruba()` |
 | `ErroreEsito`          | `inviaEsito()`: esito rifiutato, con `codiceAruba()` e `descrizioneAruba()`              |
 
-Gli argomenti sbagliati (chiave mancante, file oltre 5 MB, esito non valido) lanciano `InvalidArgumentException`
-prima di chiamare Aruba.
+Restano fuori solo gli argomenti sbagliati, da correggere nel codice o nella configurazione: opzione o filtro
+sconosciuti, chiave mancante, esito non valido, credenziali vuote lanciano `InvalidArgumentException` prima di
+chiamare Aruba; il simulatore usato in produzione lancia `LogicException`.
 
 ## Limiti di Aruba
 
@@ -412,6 +469,39 @@ Come aiuta il package:
 Attenzione: i limiti per IP valgono per tutto il server. Se sullo stesso server girano più programmi (o più
 installazioni dello stesso gestionale) che chiamano Aruba nello stesso momento, i limiti li condividono.
 
+## Filtri di ricerca
+
+Terzo argomento di `cerca()` e `cercaTutte()`, con i nomi di Aruba. Le maiuscole non contano, come per Aruba:
+`senderVatCode` vale `senderVatcode`.
+
+| Filtro                                   | Ricevute | Inviate | Cosa filtra                                                     |
+| ---------------------------------------- | :------: | :-----: | --------------------------------------------------------------- |
+| `receiverCountry`, `receiverVatcode`     | sì       | sì      | nazione e partita IVA di chi riceve la fattura                  |
+| `receiverFiscalcode`                     | -        | sì      | codice fiscale di chi riceve                                    |
+| `senderCountry`, `senderVatcode`         | sì       | sì      | nazione e partita IVA di chi emette la fattura                  |
+| `senderFiscalcode`                       | sì       | -       | codice fiscale di chi emette                                    |
+| `status`                                 | -        | sì      | stato della fattura (es. `Consegnata`)                          |
+| `documentType`                           | sì       | sì      | tipo di documento (es. `TD01`)                                  |
+| `modifiedStartDate`, `modifiedEndDate`   | sì       | sì      | data dell'ultima modifica: una stringa ISO 8601 o un `DateTime` |
+
+Con un account Premium (più aziende) sono obbligatori `receiverCountry` e `receiverVatcode` per le ricevute,
+`senderCountry` e `senderVatcode` per le inviate.
+
+Un nome fuori da questo elenco lancia `InvalidArgumentException` prima di chiamare Aruba, con il nome giusto
+suggerito. Serve perché Aruba ignora in silenzio i parametri che non conosce: con un nome sbagliato risponderebbe
+come se il filtro non ci fosse, cioè con le fatture di tutti.
+
+```php
+$client->fattureRicevute()->cerca($da, $a, ['senderVatcod' => '01234567890']);
+// InvalidArgumentException: Filtro di ricerca delle fatture ricevute sconosciuto: "senderVatcod" (forse "senderVatcode"?).
+// Filtri validi: receiverCountry, receiverVatcode, senderCountry, senderVatcode, senderFiscalcode, documentType, ...
+```
+
+- Un filtro `null` o vuoto non si manda.
+- L'intervallo di creazione, la pagina e la dimensione non sono filtri: sono gli argomenti di `cerca()` (in
+  `cercaTutte()` le due date e l'opzione `dimensione`).
+- In `cercaTutte()` l'errore esce al primo giro del `foreach`, come per le sue opzioni.
+
 ## Opzioni del client
 
 Quarto argomento del costruttore, tutte facoltative:
@@ -427,6 +517,27 @@ Quarto argomento del costruttore, tutte facoltative:
 | `verifica_ssl`        | true    | false per non verificare il certificato di Aruba: sconsigliato, nel login passano le credenziali |
 | `trasporto`           | cURL    | un'implementazione di `Http\Trasporto` al posto di cURL (test, proxy, log delle chiamate)        |
 | `orologio`, `attesa`  | -       | solo per i test: sostituiscono `microtime()` e `usleep()`                                        |
+
+Le opzioni sono controllate quando si crea il client: un nome scritto male o un valore del tipo sbagliato lancia
+subito `InvalidArgumentException`, con il nome giusto suggerito e l'elenco dei nomi validi.
+
+```php
+new Client($utente, $password, Ambiente::DEMO, ['pausa_chiamata' => 0]);
+// InvalidArgumentException: Opzione del client sconosciuta: "pausa_chiamata" (forse "pausa_chiamate"?). Opzioni valide: ...
+
+new Client($utente, $password, Ambiente::DEMO, ['verifica_ssl' => 'false']);
+// InvalidArgumentException: L'opzione "verifica_ssl" deve essere true o false (un booleano). Valore ricevuto: la stringa "false"
+```
+
+- `verifica_ssl` accetta solo `true` o `false`. Un valore letto da un file di configurazione va convertito prima:
+  la stringa `'false'`, in PHP, con un cast a booleano diventa `true`.
+- I numeri (`pausa_chiamate`, `margine_token`, `timeout`) possono essere anche stringhe numeriche (`'60'`).
+  `timeout` è almeno 1, gli altri due almeno 0.
+- Un'opzione con valore `null` è come non indicata.
+- `file_ca` e `verifica_ssl` riguardano cURL: con un `trasporto` tuo sono accettate ma non hanno effetto.
+
+Lo stesso controllo vale per le opzioni di `cercaTutte()` (`giorni_finestra`, `dimensione`,
+`quando_finestra_completata`): lì l'errore esce al primo giro del `foreach`, perché `cercaTutte()` è un generator.
 
 ## Tutti i metodi
 
@@ -458,23 +569,44 @@ Non sono coperti: le comunicazioni (liquidazioni IVA, dati fatture), i download 
 ## Dettagli tecnici
 
 - **Token**: riusato finché mancano più di 5 minuti alla scadenza, poi rinnovato con il refresh token (valido fino a
-  30 minuti dopo la scadenza), altrimenti nuovo login. Se un servizio risponde 401: un nuovo login e una sola
-  ripetizione della chiamata.
+  30 minuti dopo la scadenza), altrimenti nuovo login. Se un servizio risponde 401 per il token (intestazione
+  `WWW-Authenticate`): un nuovo login e una sola ripetizione della chiamata. Se Aruba rifiuta il refresh token si passa al login con la password; se invece il
+  rinnovo fallisce per un guasto di Aruba (5xx), per il limite di chiamate (429) o per la rete, l'errore esce
+  subito, senza un secondo login.
+- **401 senza permesso**: Aruba risponde 401 anche quando il token è valido ma l'utente non può fare quella
+  richiesta, per esempio una ricerca con la partita IVA di un cedente non registrato sull'account ("delega FAW-IN
+  non presente"). In quel caso non c'è un nuovo login: esce un `ErroreRisposta` con `statoHttp()` 401 e il motivo
+  di Aruba nel messaggio.
+- **Scadenza del token**: è l'ora del tuo server al momento del login più la durata indicata da Aruba (`expires_in`,
+  30 minuti). L'ora assoluta scritta da Aruba non si usa: così un server con l'orologio sbagliato non vede ogni
+  token come già scaduto (sarebbe un login a ogni chiamata, e Aruba ne ammette uno al minuto).
 - **Date**: mandate ad Aruba in UTC (`2026-11-26T09:18:52.904Z`); puoi passare `DateTimeInterface` con qualsiasi fuso
   orario. Le finestre si calcolano in UTC: sempre 48 ore esatte, anche al cambio dell'ora legale. Le date nelle
   risposte sono come le scrive Aruba: convertile nel tuo fuso prima di salvarle.
 - **File**: `file`, `unsignedFile` e `pdfFile` arrivano in base64; `Utilita::decodificaFile()` li decodifica e gestisce
   anche i file codificati due volte.
+- **Trasporto personalizzato**: se la risposta non arriva deve lanciare `ErroreConnessione`; il secondo argomento
+  dice se la richiesta era già partita (`true`), non è mai partita (`false`) o non si sa (`null`, il default). Solo
+  con `false` un invio fallito resta `ErroreConnessione`; negli altri casi diventa `InvioIncerto`.
 - **SSL**: il certificato di Aruba è sempre verificato (salvo `verifica_ssl` false). Su Windows, se PHP non ha
   `curl.cainfo` impostato, usa l'archivio dei certificati di Windows: funziona anche su WAMP/XAMPP senza configurare
   niente.
+- **Password e token nascosti**: `print_r()` e `var_dump()` del client, di un servizio o di un `Token` non mostrano
+  la password né i token (del token resta la scadenza). Da PHP 8.2 non compaiono nemmeno nella traccia delle
+  eccezioni (`#[\SensitiveParameter]`), che PHP scrive nel log o a video. Restano tre limiti:
+  - con PHP 8.0 e 8.1 la traccia di un'eccezione nata nel costruttore del client contiene la password: in
+    produzione tieni `display_errors` spento e `zend.exception_ignore_args = On` nel `php.ini`;
+  - `var_export()` e la conversione `(array)` leggono le proprietà direttamente e mostrano tutto;
+  - un `trasporto` tuo riceve il token nelle intestazioni e la password nel corpo del login: non scriverli nei log
+    e segna i due parametri con `#[\SensitiveParameter]`, come fa `TrasportoCurl`.
 
 ## Avvertenze
 
 - **`dryRun` lascia traccia su Aruba**: la fattura controllata non va allo SdI ma resta tra le inviate con stato
   "Inviata" (vedi [Solo controlli: `dryRun`](#solo-controlli-dryrun)).
-- **Nell'ambiente demo i limiti non sono applicati**: decine di ricerche in pochi secondi non danno 429. Il
-  comportamento in caso di limite si può provare solo con un trasporto finto (vedi [Test](#test)).
+- **Nell'ambiente demo i limiti delle ricerche non sono applicati**: decine di ricerche in pochi secondi non danno
+  429. Il limite di 1 login al minuto invece vale anche nella demo. Il comportamento in caso di limite sulle
+  ricerche si può provare solo con un trasporto finto (vedi [Test](#test)).
 - Alcuni campi sono descritti nella documentazione solo con un esempio; il package restituisce le risposte senza
   trasformarle proprio per non dipendere da quei dettagli.
 

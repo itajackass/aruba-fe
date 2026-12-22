@@ -3,7 +3,10 @@
 namespace Itajackass\ArubaFe;
 
 use Itajackass\ArubaFe\Eccezioni\ErroreAutenticazione;
+use Itajackass\ArubaFe\Eccezioni\ErroreConnessione;
 use Itajackass\ArubaFe\Eccezioni\ErroreRisposta;
+use Itajackass\ArubaFe\Eccezioni\InvioIncerto;
+use Itajackass\ArubaFe\Eccezioni\LoginNonDisponibile;
 use Itajackass\ArubaFe\Eccezioni\LimiteChiamate;
 use Itajackass\ArubaFe\Http\Risposta;
 use Itajackass\ArubaFe\Http\Trasporto;
@@ -34,6 +37,9 @@ use Itajackass\ArubaFe\Servizi\Simulatore;
  * - trasporto             Trasporto, al posto di cURL (test)
  * - orologio              callable(): float, al posto di microtime(true) (test)
  * - attesa                callable(float $secondi): void, al posto di usleep (test)
+ *
+ * Un nome di opzione sconosciuto o un valore del tipo sbagliato lancia \InvalidArgumentException (vedi Opzioni): i
+ * numeri possono essere anche stringhe numeriche, verifica_ssl solo true o false, null = opzione non indicata.
  */
 final class Client
 {
@@ -53,31 +59,49 @@ final class Client
 	private $attesa;
 	private ?float $ultimaChiamata = null;
 
-	public function __construct(string $username, string $password, string $ambiente = Ambiente::PRODUZIONE, array $opzioni = [])
-	{
+	/** Nomi delle opzioni del costruttore: un nome fuori da questo elenco è un errore (vedi Opzioni::controllaNomi()). */
+	private const OPZIONI = ['token', 'quando_cambia_token', 'pausa_chiamate', 'margine_token', 'timeout', 'file_ca', 'verifica_ssl', 'trasporto', 'orologio', 'attesa'];
+
+	/**
+	 * @throws \InvalidArgumentException credenziali vuote, ambiente inesistente, opzione sconosciuta o con un valore
+	 *                                   del tipo sbagliato
+	 */
+	public function __construct(
+		string $username,
+		// #[\SensitiveParameter] (da PHP 8.2; con 8.0 e 8.1 è ignorato): nella traccia di un'eccezione nata qui
+		// dentro, che PHP scrive nel log o a video, al posto del valore compare "Object(SensitiveParameterValue)".
+		// Senza, la password si leggerebbe nella riga "Client->__construct('utente', 'password', ...)"
+		#[\SensitiveParameter] string $password,
+		string $ambiente = Ambiente::PRODUZIONE,
+		#[\SensitiveParameter] array $opzioni = [] // contiene il token
+	) {
 		if ($username === '' || $password === '') {
 			throw new \InvalidArgumentException('Username e password di Aruba sono obbligatori');
 		}
 		Ambiente::url($ambiente, Ambiente::HOST_WS); // controlla che l'ambiente esista
 
-		$token = $opzioni['token'] ?? null;
-		if ($token !== null && !$token instanceof Token) {
-			throw new \InvalidArgumentException("L'opzione token deve essere un Token (usa Token::daArray())");
-		}
+		// le opzioni si controllano tutte prima di usarle: un nome scritto male o un valore del tipo sbagliato non
+		// deve passare in silenzio (con "pausa_chiamata" restavano i 5 secondi, 'verifica_ssl' => 'false' valeva true)
+		Opzioni::controllaNomi($opzioni, self::OPZIONI, 'del client');
 
 		$this->username = $username;
 		$this->password = $password;
 		$this->ambiente = $ambiente;
-		$this->token = $token;
-		$this->quandoCambiaToken = $opzioni['quando_cambia_token'] ?? null;
-		$this->pausaChiamate = max(0.0, (float) ($opzioni['pausa_chiamate'] ?? 5.0));
-		$this->margineToken = max(0, (int) ($opzioni['margine_token'] ?? 300));
-		$this->timeout = max(1, (int) ($opzioni['timeout'] ?? 30));
-		$this->trasporto = $opzioni['trasporto'] ?? new TrasportoCurl($opzioni['file_ca'] ?? null, (bool) ($opzioni['verifica_ssl'] ?? true));
-		$this->orologio = $opzioni['orologio'] ?? static function (): float {
+		$this->token = Opzioni::oggetto($opzioni, 'token', Token::class, 'usa Token::daArray()');
+		$this->quandoCambiaToken = Opzioni::funzione($opzioni, 'quando_cambia_token');
+		$this->pausaChiamate = (float) Opzioni::numero($opzioni, 'pausa_chiamate', 5.0, 0, false);
+		$this->margineToken = Opzioni::numero($opzioni, 'margine_token', 300, 0, true);
+		// almeno 1: per cURL 0 vorrebbe dire "senza limite", e una chiamata senza risposta resterebbe ferma per sempre
+		$this->timeout = Opzioni::numero($opzioni, 'timeout', 30, 1, true);
+		// file_ca e verifica_ssl si controllano anche quando c'è "trasporto", dove non hanno effetto: chi ha le
+		// opzioni in un array solo e nei test cambia il trasporto non deve toglierle
+		$fileCa = Opzioni::testo($opzioni, 'file_ca');
+		$verificaSsl = Opzioni::booleano($opzioni, 'verifica_ssl', true);
+		$this->trasporto = Opzioni::oggetto($opzioni, 'trasporto', Trasporto::class) ?? new TrasportoCurl($fileCa, $verificaSsl);
+		$this->orologio = Opzioni::funzione($opzioni, 'orologio') ?? static function (): float {
 			return microtime(true);
 		};
-		$this->attesa = $opzioni['attesa'] ?? static function (float $secondi): void {
+		$this->attesa = Opzioni::funzione($opzioni, 'attesa') ?? static function (float $secondi): void {
 			usleep((int) round($secondi * 1000000));
 		};
 	}
@@ -108,6 +132,28 @@ final class Client
 		return new Simulatore($this);
 	}
 
+	/**
+	 * Quello che mostrano print_r() e var_dump() del client (e dei servizi, che lo contengono): senza la password. Il
+	 * token lo nasconde Token::__debugInfo(). Un client stampato per capire un problema finisce in una pagina, in un
+	 * log o in un ticket: lì le credenziali non devono arrivare.
+	 *
+	 * Non vale per var_export() e per la conversione (array), che leggono le proprietà direttamente.
+	 */
+	public function __debugInfo(): array
+	{
+		return [
+			'username' => $this->username,
+			'password' => '(nascosta)',
+			'ambiente' => $this->ambiente,
+			'token' => $this->token,
+			'quandoCambiaToken' => $this->quandoCambiaToken !== null ? '(funzione)' : null,
+			'pausaChiamate' => $this->pausaChiamate,
+			'margineToken' => $this->margineToken,
+			'timeout' => $this->timeout,
+			'trasporto' => $this->trasporto,
+		];
+	}
+
 	/** Token attuale (null se non c'è ancora stato un login). */
 	public function token(): ?Token
 	{
@@ -135,7 +181,9 @@ final class Client
 					'refresh_token' => $this->token->refreshToken(),
 				]));
 			} catch (ErroreAutenticazione $e) {
-				// refresh rifiutato (invalid_grant, es. già usato da un altro processo): si prova con la password
+				// refresh rifiutato (invalid_grant, es. già usato da un altro processo): si prova con la password.
+				// Solo questo caso: se Aruba è in errore (LoginNonDisponibile) o ha risposto 429 l'eccezione esce,
+				// perché un secondo login subito dopo fallirebbe uguale e conterebbe nel limite di 1 al minuto
 			}
 		}
 
@@ -198,13 +246,30 @@ final class Client
 			$token = $this->autentica($tentativo > 1);
 			$this->rispettaPausa();
 
-			$risposta = $this->trasporto->invia($metodo, $url, array_merge($intestazioni, [
-				'Authorization: Bearer ' . $token->accessToken(),
-			]), $corpoJson, $this->timeout);
+			try {
+				$risposta = $this->trasporto->invia($metodo, $url, array_merge($intestazioni, [
+					'Authorization: Bearer ' . $token->accessToken(),
+				]), $corpoJson, $this->timeout);
+			} catch (ErroreConnessione $e) {
+				// scrittura partita ma senza risposta (es. timeout): Aruba può averla ricevuta lo stesso, quindi non
+				// è un "non raggiungibile" da ripetere. Solo se il trasporto garantisce che non è mai partita
+				// (false) resta un ErroreConnessione. Il login non passa di qui: un suo errore non è mai incerto
+				if ($metodo !== 'GET' && $e->richiestaInviata() !== false) {
+					throw new InvioIncerto(
+						'La risposta di Aruba non è arrivata, ma la richiesta era partita: non si sa se Aruba l\'ha ricevuta. '
+						. 'Non ripeterla senza aver controllato (' . $e->getMessage() . ')',
+						null,
+						'',
+						$e
+					);
+				}
+				throw $e;
+			}
 
 			// 401 = token non più valido anche se non scaduto (es. sostituito da un login fatto altrove):
-			// un solo nuovo login e si riprova; un secondo 401 è un errore vero
-			if ($risposta->stato() === 401 && $tentativo === 1) {
+			// un solo nuovo login e si riprova; un secondo 401 è un errore vero. Non per il 401 dei permessi
+			// (vedi rifiutoPerPermessi): lì il token è buono e un nuovo login non cambierebbe niente
+			if ($risposta->stato() === 401 && $tentativo === 1 && !self::rifiutoPerPermessi($risposta)) {
 				$tentativo++;
 				continue;
 			}
@@ -216,7 +281,8 @@ final class Client
 		return $risposta;
 	}
 
-	private function signin(array $campi): Token
+	// $campi contiene la password o il refresh token: non devono comparire nella traccia di un errore del login
+	private function signin(#[\SensitiveParameter] array $campi): Token
 	{
 		// le credenziali vanno nel corpo, codificate: una password con & o + nella query o non codificata
 		// romperebbe la richiesta (e Aruba blocca i login con le credenziali nella query string)
@@ -229,19 +295,35 @@ final class Client
 			throw $this->limiteChiamate($risposta, 'login');
 		}
 
+		$stato = $risposta->stato();
 		$dati = json_decode($risposta->corpo(), true);
 
-		if ($risposta->stato() !== 200 || !is_array($dati) || empty($dati['access_token'])) {
+		if ($stato === 200 && is_array($dati) && !empty($dati['access_token'])) {
+			return Token::daRispostaAruba($dati, $this->adesso());
+		}
+
+		// Rifiuto di Aruba (credenziali errate, refresh token non più valido, account disattivato): stato 4xx, o un
+		// suo "error" nel JSON. Solo questo è un ErroreAutenticazione
+		if (($stato >= 400 && $stato < 500) || (is_array($dati) && !empty($dati['error']))) {
 			$dettaglio = is_array($dati) ? trim(($dati['error'] ?? '') . ' ' . ($dati['error_description'] ?? '')) : '';
-			// il corpo si allega solo se è un errore: in caso di successo conterrebbe i token
 			throw new ErroreAutenticazione(
-				'Login Aruba non riuscito (HTTP ' . $risposta->stato() . ')' . ($dettaglio !== '' ? ': ' . $dettaglio : ''),
-				$risposta->stato(),
-				empty($dati['access_token']) ? $risposta->corpo() : ''
+				'Login Aruba non riuscito (HTTP ' . $stato . ')' . ($dettaglio !== '' ? ': ' . $dettaglio : ''),
+				$stato,
+				// con stato 200 il corpo non si allega mai: potrebbe contenere un token
+				$stato !== 200 ? $risposta->corpo() : ''
 			);
 		}
 
-		return Token::daRispostaAruba($dati, $this->adesso());
+		// Tutto il resto è un guasto di Aruba e non dice niente sulle credenziali: errore del server (5xx) o una
+		// risposta 200 che non è il JSON con il token (pagina di manutenzione, risposta troncata). Con stato 200 il
+		// testo non si riporta e non si allega: una risposta troncata può contenere un pezzo di token
+		throw new LoginNonDisponibile(
+			'Login Aruba non disponibile (HTTP ' . $stato . '): '
+			. ($stato === 200 ? 'la risposta non contiene il token' : 'errore del server di Aruba, non delle credenziali')
+			. ', riprovare più tardi' . ($stato !== 200 ? $this->estrattoErrore($risposta) : ''),
+			$stato,
+			$stato !== 200 ? $risposta->corpo() : ''
+		);
 	}
 
 	private function impostaToken(Token $token): Token
@@ -263,17 +345,40 @@ final class Client
 		if ($stato === 429) {
 			throw $this->limiteChiamate($risposta, 'servizio');
 		}
-		if ($stato === 401) {
+		if ($stato === 401 && !self::rifiutoPerPermessi($risposta)) {
 			throw new ErroreAutenticazione('Aruba rifiuta il token anche dopo un nuovo login (HTTP 401)', $stato, $risposta->corpo());
 		}
 
 		throw new ErroreRisposta('Aruba ha risposto con un errore (HTTP ' . $stato . ')' . $this->estrattoErrore($risposta), $stato, $risposta->corpo());
 	}
 
+	/**
+	 * Un 401 che non riguarda il token ma i permessi dell'utente. Aruba usa il 401 per due cose diverse (visto sulla
+	 * demo, dicembre 2026):
+	 * - token non valido: intestazione WWW-Authenticate: Bearer error="invalid_token" e corpo vuoto;
+	 * - utente senza permesso per quella richiesta, es. ricerca con la partita IVA di un cedente non registrato
+	 *   sull'account: nessuna WWW-Authenticate e un JSON con il motivo ("Detail": "Non autorizzato: delega FAW-IN
+	 *   non presente").
+	 * Nel secondo caso il token è buono: rifare il login non serve, consuma il limite di 1 login al minuto (anche
+	 * nella demo) e, se quel limite è già raggiunto, trasforma l'errore in un 429 che nasconde il motivo vero. Si
+	 * riconosce solo il caso sicuro (niente WWW-Authenticate e un JSON nel corpo): ogni altro 401 resta "token non
+	 * valido", come prima. Diventa un ErroreRisposta con stato 401 e il motivo scritto da Aruba.
+	 */
+	private static function rifiutoPerPermessi(Risposta $risposta): bool
+	{
+		if ($risposta->stato() !== 401 || $risposta->intestazione('WWW-Authenticate') !== null) {
+			return false;
+		}
+		$dati = json_decode($risposta->corpo(), true);
+
+		return is_array($dati) && $dati !== [];
+	}
+
 	private function limiteChiamate(Risposta $risposta, string $tipo): LimiteChiamate
 	{
 		$riprova = $risposta->intestazione('Retry-After');
-		$riprova = ($riprova !== null && ctype_digit($riprova)) ? (int) $riprova : null;
+		// preg_match e non ctype_digit: ctype è un'estensione che il package non richiede
+		$riprova = ($riprova !== null && preg_match('/^\d+$/', $riprova) === 1) ? (int) $riprova : null;
 
 		return new LimiteChiamate(
 			'Limite di chiamate ad Aruba superato (' . $tipo . ', HTTP 429): riprovare più tardi' . ($riprova !== null ? " (tra {$riprova} secondi)" : ''),
@@ -288,14 +393,30 @@ final class Client
 	{
 		$dati = json_decode($risposta->corpo(), true);
 		if (is_array($dati)) {
-			foreach (['errorDescription', 'error_description', 'message', 'error'] as $campo) {
+			// Detail: gli errori dei servizi v2 visti sulla demo (400 parametro mancante, 401 senza delega) sono
+			// {"Type", "Title", "Status", "Detail", "Instance", "Message"}, con il motivo in Detail
+			foreach (['errorDescription', 'error_description', 'Detail', 'detail', 'message', 'error', 'Title'] as $campo) {
 				if (!empty($dati[$campo]) && is_string($dati[$campo])) {
 					return ': ' . $dati[$campo];
 				}
 			}
 		}
 		$testo = trim(strip_tags($risposta->corpo()));
-		return $testo !== '' ? ': ' . mb_substr($testo, 0, 200) : '';
+		return $testo !== '' ? ': ' . self::primiCaratteri($testo, 200) : '';
+	}
+
+	/**
+	 * Primi $quanti caratteri di un testo, senza mb_substr: mbstring è un'estensione che il package non richiede, e
+	 * senza di lei un errore di Aruba non in JSON diventava un errore fatale di PHP. Con /u si contano i caratteri
+	 * UTF-8 (una lettera accentata non viene spezzata a metà); se il testo non è UTF-8 valido preg_match non trova
+	 * niente e si tagliano i byte.
+	 */
+	private static function primiCaratteri(string $testo, int $quanti): string
+	{
+		if (preg_match('/^.{0,' . $quanti . '}/su', $testo, $trovato) === 1) {
+			return $trovato[0];
+		}
+		return substr($testo, 0, $quanti);
 	}
 
 	private function rispettaPausa(): void

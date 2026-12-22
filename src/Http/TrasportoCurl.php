@@ -29,7 +29,9 @@ final class TrasportoCurl implements Trasporto
 		$this->verificaSsl = $verificaSsl;
 	}
 
-	public function invia(string $metodo, string $url, array $intestazioni, ?string $corpo, int $timeoutSecondi): Risposta
+	// #[\SensitiveParameter] (da PHP 8.2): le intestazioni contengono il token ("Authorization: Bearer ...") e il
+	// corpo del login la password; non devono comparire nella traccia di un ErroreConnessione
+	public function invia(string $metodo, string $url, #[\SensitiveParameter] array $intestazioni, #[\SensitiveParameter] ?string $corpo, int $timeoutSecondi): Risposta
 	{
 		$ch = curl_init($url);
 		$ricevute = [];
@@ -68,7 +70,13 @@ final class TrasportoCurl implements Trasporto
 		$corpoRisposta = curl_exec($ch);
 
 		if ($corpoRisposta === false) {
-			throw new ErroreConnessione('Connessione ad Aruba non riuscita (cURL ' . curl_errno($ch) . '): ' . curl_error($ch));
+			// CURLINFO_REQUEST_SIZE = byte della richiesta già spediti: 0 se la connessione non si è mai aperta (DNS,
+			// connessione rifiutata, certificato, timeout di connessione), maggiore di 0 se la richiesta era partita e
+			// manca solo la risposta. Serve al client per capire se un invio può essere arrivato lo stesso (InvioIncerto)
+			throw new ErroreConnessione(
+				'Connessione ad Aruba non riuscita (cURL ' . curl_errno($ch) . '): ' . curl_error($ch),
+				(int) curl_getinfo($ch, CURLINFO_REQUEST_SIZE) > 0
+			);
 		}
 
 		return new Risposta((int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE), $ricevute, (string) $corpoRisposta);

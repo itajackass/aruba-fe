@@ -12,6 +12,8 @@ use Itajackass\ArubaFe\Eccezioni\ErroreRisposta;
  *
  * Filtri di ricerca (nomi di Aruba): senderCountry e senderVatcode (obbligatori per gli account Premium),
  * receiverCountry, receiverVatcode, receiverFiscalcode, status, documentType, modifiedStartDate, modifiedEndDate.
+ * Un nome fuori da questo elenco (es. senderVatcod) è rifiutato prima di chiamare Aruba, che lo ignorerebbe senza
+ * errori; le maiuscole non contano (senderVatCode vale senderVatcode), come per Aruba.
  *
  * Stato di ogni fattura in invoices[].status: Presa in carico, Errore elaborazione (motivo in statusDescription),
  * Inviata, Scartata, Non consegnata, Recapito impossibile, Consegnata, Accettata, Rifiutata, Decorrenza termini.
@@ -29,6 +31,16 @@ final class FattureInviate extends RicercaFatture
 	protected function opzioniDettaglio(): array
 	{
 		return ['includeFile', 'includePdf'];
+	}
+
+	protected function filtriRicerca(): array
+	{
+		return ['senderCountry', 'senderVatcode', 'receiverCountry', 'receiverVatcode', 'receiverFiscalcode', 'status', 'documentType', 'modifiedStartDate', 'modifiedEndDate'];
+	}
+
+	protected function nomeFatture(): string
+	{
+		return 'delle fatture inviate';
 	}
 
 	/**
@@ -50,7 +62,11 @@ final class FattureInviate extends RicercaFatture
 	 *                       - credential, domain (string): credenziali della firma automatica, se l'utente le ha
 	 * @return array errorCode ("0000"), errorDescription, uploadFileName (nome assegnato da Aruba: è la chiave per
 	 *               ritrovare la fattura con dettaglio(['filename' => ...]) e per le notifiche)
-	 * @throws ErroreInvio se Aruba rifiuta la fattura nei controlli sincroni
+	 * @throws ErroreInvio se Aruba rifiuta la fattura nei controlli sincroni, oppure se il file è vuoto o supera
+	 *         5 MB (fermato dal package senza chiamare Aruba: statoHttp() null)
+	 * @throws \Itajackass\ArubaFe\Eccezioni\InvioIncerto se la richiesta è partita ma non si sa se Aruba l'ha
+	 *         registrata (risposta non arrivata, errore 500 / 502 / 504): non ricaricare senza aver controllato
+	 * @throws \InvalidArgumentException opzione sconosciuta (errore nel codice, non nella fattura)
 	 */
 	public function carica(string $xml, array $opzioni = []): array
 	{
@@ -63,7 +79,8 @@ final class FattureInviate extends RicercaFatture
 	 * @param string $file contenuto del file firmato (binario, non in base64)
 	 * @param array $opzioni dryRun, skipExtraSchema, senderPIVA (come carica())
 	 * @return array errorCode, errorDescription, uploadFileName
-	 * @throws ErroreInvio se Aruba rifiuta la fattura nei controlli sincroni
+	 * @throws ErroreInvio se Aruba rifiuta la fattura nei controlli sincroni, o se il file è vuoto o supera 5 MB
+	 * @throws \Itajackass\ArubaFe\Eccezioni\InvioIncerto come carica()
 	 */
 	public function caricaFirmata(string $file, array $opzioni = []): array
 	{
@@ -72,13 +89,15 @@ final class FattureInviate extends RicercaFatture
 
 	private function invia(string $percorso, string $contenuto, array $opzioni, array $ammesse): array
 	{
+		// Controlli prima della chiamata: Aruba respingerebbe comunque questi file, ma consumando una richiesta del
+		// limite per IP. Sono ErroreInvio, con i codici di Aruba per gli stessi motivi (0002 dataFile mancante, 0033
+		// file oltre la dimensione massima), e non \InvalidArgumentException: dipendono dal contenuto della fattura,
+		// quindi devono finire nello stesso catch dei rifiuti di Aruba
 		if ($contenuto === '') {
-			throw new \InvalidArgumentException('Il file della fattura è vuoto');
+			throw ErroreInvio::primaDellaChiamata('0002', 'Il file della fattura è vuoto');
 		}
-		// controllo prima della chiamata: un file troppo grande verrebbe comunque respinto, ma consumerebbe una
-		// richiesta del limite per IP
 		if (strlen($contenuto) > self::DIMENSIONE_MASSIMA) {
-			throw new \InvalidArgumentException('Il file della fattura supera i 5 MB ammessi da Aruba');
+			throw ErroreInvio::primaDellaChiamata('0033', 'Il file della fattura supera i 5 MB ammessi da Aruba');
 		}
 
 		$corpo = ['dataFile' => base64_encode($contenuto)];
@@ -101,7 +120,7 @@ final class FattureInviate extends RicercaFatture
 			if (is_array($dati) && !empty($dati['errorCode'])) {
 				throw new ErroreInvio((string) $dati['errorCode'], (string) ($dati['errorDescription'] ?? ''), $e->statoHttp(), $e->corpoRisposta());
 			}
-			throw $e;
+			throw $this->erroreScrittura($e);
 		}
 
 		$dati = $risposta->json();

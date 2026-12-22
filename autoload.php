@@ -1,7 +1,7 @@
 <?php
 
 /*
-	Autoload per usare il package senza composer (script di prova in esempi/ e test/).
+	Autoload per usare il package senza composer (lo usano i test in test/).
 	Con composer basta l'autoload PSR-4 di composer.json e questo file non serve.
 */
 

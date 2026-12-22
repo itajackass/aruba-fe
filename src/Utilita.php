@@ -2,6 +2,8 @@
 
 namespace Itajackass\ArubaFe;
 
+use Itajackass\ArubaFe\Eccezioni\ErroreRisposta;
+
 /**
  * Funzioni di servizio senza stato: date per Aruba, finestre di ricerca, decodifica dei file.
  */
@@ -56,6 +58,10 @@ final class Utilita
 	 *
 	 * Alcuni file arrivano codificati due volte in base64: se dopo la prima decodifica il testo è ancora base64
 	 * puro, si decodifica di nuovo. Un XML (contiene "<") o un p7m (binario) non possono essere scambiati per base64.
+	 *
+	 * @throws ErroreRisposta se il testo non è base64: è un dato sbagliato arrivato da Aruba, non un argomento
+	 *                        sbagliato di chi chiama, quindi è un ArubaException come le altre risposte non leggibili
+	 *                        (prima era un \InvalidArgumentException, che catch (ArubaException) non prende)
 	 */
 	public static function decodificaFile(?string $base64): string
 	{
@@ -65,7 +71,8 @@ final class Utilita
 
 		$contenuto = base64_decode($base64, true);
 		if ($contenuto === false) {
-			throw new \InvalidArgumentException('Il file ricevuto da Aruba non è un base64 valido');
+			// il contenuto non si allega all'eccezione: può essere un file di qualche MB
+			throw new ErroreRisposta('Il file ricevuto da Aruba non è un base64 valido');
 		}
 
 		$compatto = preg_replace('/\s+/', '', $contenuto);
